@@ -1,6 +1,11 @@
 import mongoose from "mongoose";
 import { SERVICE_CATEGORIES } from "../constants/service.constants.js";
 
+// Allowed About-tile icons (MaterialCommunityIcons names used by the User App).
+// Allowed Key-Benefits tile icons (same line-art set as the User App).
+export const SERVICE_BENEFIT_ICONS = ["mustache","palette-outline","content-cut","shield-check-outline","auto-fix","water-outline","creation-outline","chevron-triple-up","leaf","spa-outline","hair-dryer-outline","clock-check-outline","check-decagram-outline"];
+export const SERVICE_ABOUT_ICONS = ["face-man-outline","face-woman-outline","face-man-shimmer-outline","face-woman-shimmer-outline","content-cut","mustache","palette-outline","hair-dryer-outline","hand-back-left-outline","spa-outline","lotion-outline"];
+
 
 //////////////////////////////////////////////////////
 // DEVELOPER NOTES — READ BEFORE TOUCHING THIS FILE
@@ -105,6 +110,17 @@ const ServiceSchema = new mongoose.Schema(
       required: true,
       min:      1,
       set:      (v) => Math.round(v),
+    },
+
+    // Original price / MRP — optional. When set it is always higher than
+    // `price`; the customer app shows it struck through with the computed
+    // "% OFF". null = no discount shown. The % is never stored.
+    originalPrice: {
+      type:    Number,
+      min:     1,
+      max:     100000,
+      default: null,
+      set:     (v) => (v === null || v === undefined ? null : Math.round(v)),
     },
 
     //////////////////////////////////////////////////////////
@@ -258,6 +274,75 @@ const ServiceSchema = new mongoose.Schema(
       default:   "",
     },
 
+    // Line-art icon on the customer "About This Service" tile. "" = automatic
+    // (the customer app picks one from the service name/category). Only this
+    // fixed set is allowed so every service keeps the same look.
+    aboutIcon: {
+      type:    String,
+      enum:    ["", ...SERVICE_ABOUT_ICONS],
+      default: "",
+    },
+
+    // Optional salon photo for the About tile (shown instead of the icon,
+    // same square rounded tile). null = use the icon.
+    aboutImage: {
+      type:    String,
+      trim:    true,
+      default: null,
+    },
+
+    // "Need to Know" — owner-written short points (each optional, max 6
+    // points of up to 120 characters). Shown to customers as the salon's
+    // own information. Cancellation policy is NOT here (platform-managed).
+    preCare: {
+      type: [{ type: String, trim: true, maxlength: 120 }],
+      default: [],
+      validate: { validator: (v) => !v || v.length <= 6, message: "At most 6 pre-care points" },
+    },
+    postCare: {
+      type: [{ type: String, trim: true, maxlength: 120 }],
+      default: [],
+      validate: { validator: (v) => !v || v.length <= 6, message: "At most 6 post-care points" },
+    },
+    safetyNotes: {
+      type: [{ type: String, trim: true, maxlength: 120 }],
+      default: [],
+      validate: { validator: (v) => !v || v.length <= 6, message: "At most 6 safety & hygiene points" },
+    },
+
+    // Owner-uploaded logo per brand in `brandsUsed`: [{ brand, logoUrl }].
+    // A brand without a logo is shown as a monogram tile in the customer app.
+    brandLogos: {
+      type: [{
+        _id:     false,
+        brand:   { type: String, trim: true, maxlength: 60 },
+        logoUrl: { type: String, trim: true },
+      }],
+      default: [],
+    },
+
+    // Owner-chosen icon per Key Benefit: [{ benefit: "<exact text>", icon }].
+    // A benefit without an entry gets the automatic icon in the customer app.
+    // (An array, not a Map — benefit text may contain "." which Map keys can't.)
+    benefitIcons: {
+      type: [{
+        _id:     false,
+        benefit: { type: String, trim: true, maxlength: 60 },
+        icon:    { type: String, enum: SERVICE_BENEFIT_ICONS },
+      }],
+      default: [],
+    },
+
+    // One-line sub-heading under the service name on the customer
+    // Service Details page — Example: "Deep Cleansing • Oil Control • Skin Refresh".
+    // Optional; "" = not set (the User App then hides it).
+    tagline: {
+      type:      String,
+      trim:      true,
+      maxlength: 80,
+      default:   "",
+    },
+
     // Gallery images — detail page horizontal scroll
     // API level: max 8 images
     images: {
@@ -269,6 +354,26 @@ const ServiceSchema = new mongoose.Schema(
     introVideo: {
       type:    String,
       default: null,
+    },
+
+    // Length of introVideo in seconds (shown as "2:14" on Watch Demo).
+    introVideoSeconds: {
+      type:    Number,
+      min:     1,
+      max:     300,
+      default: null,
+    },
+
+    // "Watch How It's Done" — short videos per step, in order (max 5).
+    stepVideos: {
+      type: [{
+        _id:             false,
+        title:           { type: String, trim: true, maxlength: 40, required: true },
+        url:             { type: String, trim: true, required: true },
+        durationSeconds: { type: Number, min: 1, max: 120, default: null },
+      }],
+      default: [],
+      validate: { validator: (v) => !v || v.length <= 5, message: "At most 5 step videos" },
     },
 
     // Benefit pills — Example: ["Anti-Frizz", "Shine Boost"]
@@ -293,6 +398,20 @@ const ServiceSchema = new mongoose.Schema(
     steps: {
       type:    [String],
       default: [],
+    },
+
+    // Full "What's Included" steps (Step 1, 2, 3 … in order). `steps` above
+    // always mirrors the titles so older apps keep working.
+    stepDetails: {
+      type: [{
+        _id:         false,
+        title:       { type: String, trim: true, maxlength: 40, required: true },
+        minutes:     { type: Number, min: 1, max: 120, default: null },
+        description: { type: String, trim: true, maxlength: 160, default: "" },
+        imageUrl:    { type: String, trim: true, default: null },
+      }],
+      default: [],
+      validate: { validator: (v) => !v || v.length <= 10, message: "At most 10 steps" },
     },
 
     // Result duration text — Example: "Results last 10-15 days"
