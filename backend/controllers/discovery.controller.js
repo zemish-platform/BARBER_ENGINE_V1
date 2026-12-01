@@ -595,7 +595,7 @@ export const getSalonServices = async (req, res) => {
     if (category) serviceFilter.category = category;
 
     const services = await Service.find(serviceFilter)
-      .select("_id name price duration category applicableFor thumbnailImage imageUrl images isFeatured description benefits suitableFor brandsUsed steps beforeAfterImages resultsDurationText buffer bufferMin bufferMax")
+      .select("_id name price originalPrice duration category applicableFor thumbnailImage imageUrl images isFeatured description tagline aboutIcon aboutImage benefitIcons stepDetails brandLogos introVideo introVideoSeconds stepVideos preCare postCare safetyNotes benefits suitableFor brandsUsed steps beforeAfterImages resultsDurationText buffer bufferMin bufferMax")
       .sort({ category: 1, name: 1 })
       .lean();
 

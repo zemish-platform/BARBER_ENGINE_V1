@@ -6,7 +6,7 @@ import mongoose from "mongoose";
 import Chair from "../models/Chair.js";
 import Salon from "../models/Salon.js";
 import SalonMedia from "../models/SalonMedia.js";
-import Service from "../models/Service.js";
+import Service, { SERVICE_ABOUT_ICONS, SERVICE_BENEFIT_ICONS } from "../models/Service.js";
 import Staff from "../models/Staff.js";
 import User from "../models/User.js";
 import { assignAdminByDistrict } from "../services/adminAssign.service.js";
@@ -45,6 +45,41 @@ const buildOnboardingSalonFilter = ({ ownerId, salonId }) => {
     return { _id: null }; // deliberately matches nothing
   }
   return { _id: salonId, ownerId, isDeleted: false };
+};
+
+///////////////////////////////////////////////////////////
+// SERVICES-MODULE SALON RESOLUTION (F-3)
+//
+// Used ONLY by the Services catalogue operations (saveServices, and
+// getReview when the Services screen asks for includeInactive=true).
+//
+//   - salonId provided → buildOnboardingSalonFilter() above: the query
+//     itself enforces {_id, ownerId, isDeleted:false}, so a foreign or
+//     invalid id simply matches nothing (404).
+//   - salonId absent  → NEVER an arbitrary Salon.findOne({ownerId}).
+//     Resolves only when the owner has exactly ONE non-deleted salon
+//     (every single-salon owner and every old installed app keeps
+//     working unchanged); two or more fails closed with
+//     AMBIGUOUS_SALON (409) instead of writing to a guessed salon.
+//
+// Returns { filter } or { error: "NOT_FOUND" | "AMBIGUOUS" }.
+///////////////////////////////////////////////////////////
+const resolveServicesSalonFilter = async ({ ownerId, salonId, session = null }) => {
+  if (salonId !== undefined && salonId !== null && salonId !== "") {
+    return { filter: buildOnboardingSalonFilter({ ownerId, salonId }) };
+  }
+  let query = Salon.find({ ownerId, isDeleted: { $ne: true } }).select("_id").limit(2);
+  if (session) query = query.session(session);
+  const candidates = await query.lean();
+  if (candidates.length === 0) return { error: "NOT_FOUND" };
+  if (candidates.length > 1) return { error: "AMBIGUOUS" };
+  return { filter: { _id: candidates[0]._id } };
+};
+
+const AMBIGUOUS_SALON_BODY = {
+  success: false,
+  code: "AMBIGUOUS_SALON",
+  message: "You own more than one salon. Specify salonId to select which one.",
 };
 
 // Same {isClosed:true}-for-every-day default already proven and
@@ -490,6 +525,13 @@ export const saveServices = async (req, res) => {
 
     const { salonId, services } = req.body;
 
+    // F-1 — true only from a client that loaded the FULL catalogue
+    // (active + inactive, via GET /review?includeInactive=true). Only
+    // then does "an inactive service is missing from the payload" mean
+    // the owner deleted it. Older clients never saw inactive services,
+    // so their omission must never be treated as a delete.
+    const includesInactive = req.body?.includesInactive === true;
+
     //////////////////////////////////////////////////////
     // 📦 VALIDATION
     //////////////////////////////////////////////////////
@@ -506,9 +548,13 @@ export const saveServices = async (req, res) => {
     //////////////////////////////////////////////////////
     // 🚫 DUPLICATE CHECK (REQUEST LEVEL)
     //////////////////////////////////////////////////////
-    const names = services.map((s) =>
-      s.name?.trim().toLowerCase()
-    );
+    // Active services only — mirrors the Service unique index
+    // ({salonId,name}, partial on isActive:true). An inactive service
+    // may legitimately share a name with an active one, and the full
+    // catalogue (F-1) now carries both.
+    const names = services
+      .filter((s) => s?.isActive !== false)
+      .map((s) => s.name?.trim().toLowerCase());
 
     if (new Set(names).size !== names.length) {
       await session.abortTransaction();
@@ -523,7 +569,19 @@ export const saveServices = async (req, res) => {
     //////////////////////////////////////////////////////
     // 🔍 GET SALON
     //////////////////////////////////////////////////////
-    const salon = await Salon.findOne(buildOnboardingSalonFilter({ ownerId, salonId })).session(session);
+    // F-3 — verified salonId, or the owner's only salon; never a guess.
+    const resolved = await resolveServicesSalonFilter({ ownerId, salonId, session });
+
+    if (resolved.error === "AMBIGUOUS") {
+      await session.abortTransaction();
+      session.endSession();
+
+      return res.status(409).json(AMBIGUOUS_SALON_BODY);
+    }
+
+    const salon = resolved.filter
+      ? await Salon.findOne(resolved.filter).session(session)
+      : null;
 
     if (!salon) {
       await session.abortTransaction();
@@ -569,9 +627,15 @@ export const saveServices = async (req, res) => {
     // documents below (existingById.get(...)._id / removedIds mapping);
     // hydrating full Mongoose documents (description, images[], etc.)
     // here was pure unnecessary overhead with zero behavioral difference.
+    // F-1/F-2 — isActive (delete guard) + the current buffer/grace
+    // values, so a field the client did not send is preserved instead
+    // of being reset to a default or null.
     const existingServices = await Service.find(
       { salonId: salon._id, isDeleted: false }
-    ).select("_id").session(session).lean();
+    )
+      .select("_id isActive buffer bufferMin bufferMax autoCompleteGraceMinutes autoNoShowGraceMinutes tagline originalPrice aboutIcon aboutImage benefitIcons stepDetails brandLogos introVideoSeconds stepVideos preCare postCare safetyNotes")
+      .session(session)
+      .lean();
 
     const existingById = new Map(
       existingServices.map((s) => [s._id.toString(), s])
@@ -626,6 +690,169 @@ export const saveServices = async (req, res) => {
         }
       }
 
+      // Original price / MRP — optional; when sent it must be a number
+      // above the selling price and at most 1,00,000.
+      if (item.originalPrice !== undefined && item.originalPrice !== null) {
+        const mrp = Number(item.originalPrice);
+        if (typeof item.originalPrice === "boolean" || !Number.isFinite(mrp)) {
+          throw new Error("Invalid original price — must be a number");
+        }
+        if (mrp > 100000) {
+          throw new Error("Original price cannot exceed ₹1,00,000");
+        }
+        if (Math.round(mrp) <= Math.round(Number(item.price))) {
+          throw new Error("Original price must be more than the selling price");
+        }
+      }
+
+      // About-tile icon — "" (automatic) or one of the fixed icons.
+      if (item.aboutIcon !== undefined && item.aboutIcon !== null && item.aboutIcon !== "") {
+        if (typeof item.aboutIcon !== "string" || !SERVICE_ABOUT_ICONS.includes(item.aboutIcon)) {
+          throw new Error("Invalid aboutIcon — choose one of the listed icons");
+        }
+      }
+
+      // About-tile photo — optional https URL.
+      if (item.aboutImage !== undefined && item.aboutImage !== null && item.aboutImage !== "") {
+        if (typeof item.aboutImage !== "string" || !/^https:\/\/\S+$/.test(item.aboutImage.trim()) || item.aboutImage.length > 500) {
+          throw new Error("Invalid aboutImage — must be an https image URL");
+        }
+      }
+
+      // Key-benefit icons — [{ benefit, icon }] with icons from the fixed set.
+      if (item.benefitIcons !== undefined && item.benefitIcons !== null) {
+        if (!Array.isArray(item.benefitIcons) || item.benefitIcons.length > 20) {
+          throw new Error("Invalid benefitIcons — must be a list of up to 20 entries");
+        }
+        for (const e of item.benefitIcons) {
+          if (!e || typeof e.benefit !== "string" || !e.benefit.trim() || e.benefit.trim().length > 60 ||
+              typeof e.icon !== "string" || !SERVICE_BENEFIT_ICONS.includes(e.icon)) {
+            throw new Error("Invalid benefitIcons entry — choose one of the listed icons");
+          }
+        }
+      }
+
+      // Need to Know lists — optional, ≤6 points, each 1–120 chars of text.
+      for (const careField of ["preCare", "postCare", "safetyNotes"]) {
+        const list = item[careField];
+        if (list === undefined || list === null) continue;
+        if (!Array.isArray(list)) throw new Error(`${careField} must be a list of points`);
+        // Blank points are simply dropped on save; only real points count.
+        if (list.some((pt) => typeof pt !== "string")) throw new Error(`Each ${careField} point must be text`);
+        const real = list.map((pt) => pt.trim()).filter(Boolean);
+        if (real.length > 6) throw new Error(`${careField} can have at most 6 points`);
+        if (real.some((pt) => pt.length > 120)) throw new Error(`Each ${careField} point can be up to 120 characters`);
+      }
+
+      // Cover photo + gallery — https image URLs only, gallery at most 8
+      // (the limit used to be enforced by the app only).
+      {
+        // http(s) both accepted so older saved photos never block a whole-catalogue save.
+        const httpsImgUrl = (u) => typeof u === "string" && /^https?:\/\/\S+$/.test(u.trim()) && u.length <= 500 && !/\/video\/upload\//.test(u);
+        if (item.thumbnailImage !== undefined && item.thumbnailImage !== null && item.thumbnailImage !== "" && !httpsImgUrl(item.thumbnailImage)) {
+          throw new Error("Invalid cover photo — must be an image link");
+        }
+        if (item.images !== undefined && item.images !== null) {
+          if (!Array.isArray(item.images) || item.images.length > 8) throw new Error("Gallery can have at most 8 photos");
+          if (!item.images.every(httpsImgUrl)) throw new Error("Invalid gallery photo — must be an image link");
+        }
+      }
+
+      // Before & After — up to 4 complete pairs of https image URLs.
+      if (item.beforeAfterImages !== undefined && item.beforeAfterImages !== null) {
+        if (!Array.isArray(item.beforeAfterImages) || item.beforeAfterImages.length > 4) {
+          throw new Error("Invalid beforeAfterImages — up to 4 pairs");
+        }
+        // http(s): older saved pairs must never block a whole-catalogue save.
+        const httpsImg = (u) => typeof u === "string" && /^https?:\/\/\S+$/.test(u.trim()) && u.length <= 500;
+        for (const pr of item.beforeAfterImages) {
+          if (!pr || !httpsImg(pr.before) || !httpsImg(pr.after)) {
+            throw new Error("Each Before & After pair needs both photos");
+          }
+        }
+      }
+
+      // Intro video length — optional whole seconds 1–300.
+      if (item.introVideoSeconds !== undefined && item.introVideoSeconds !== null) {
+        const sec = Number(item.introVideoSeconds);
+        if (!Number.isInteger(sec) || sec < 1 || sec > 300) throw new Error("Invalid introVideoSeconds — whole seconds from 1 to 300");
+      }
+
+      // Step videos — up to 5 × { title ≤40, https url, durationSeconds 1–120 }.
+      if (item.stepVideos !== undefined && item.stepVideos !== null) {
+        if (!Array.isArray(item.stepVideos) || item.stepVideos.length > 5) {
+          throw new Error("Invalid stepVideos — up to 5 videos");
+        }
+        for (const v of item.stepVideos) {
+          const t = typeof v?.title === "string" ? v.title.trim() : "";
+          if (!t || t.length > 40) throw new Error("Each step video needs a title of up to 40 characters");
+          if (typeof v.url !== "string" || !/^https:\/\/\S+$/.test(v.url.trim()) || v.url.length > 500) {
+            throw new Error("Invalid step video — must be an https video URL");
+          }
+          if (v.durationSeconds !== undefined && v.durationSeconds !== null) {
+            const d = Number(v.durationSeconds);
+            if (!Number.isInteger(d) || d < 1 || d > 120) throw new Error("Step video length must be 1 to 120 seconds");
+          }
+        }
+      }
+
+      // Brand logos — [{ brand, logoUrl (https) }], up to 20.
+      if (item.brandLogos !== undefined && item.brandLogos !== null) {
+        if (!Array.isArray(item.brandLogos) || item.brandLogos.length > 20) {
+          throw new Error("Invalid brandLogos — up to 20 entries");
+        }
+        for (const e of item.brandLogos) {
+          if (!e || typeof e.brand !== "string" || !e.brand.trim() || e.brand.trim().length > 60 ||
+              typeof e.logoUrl !== "string" || !/^https:\/\/\S+$/.test(e.logoUrl.trim()) || e.logoUrl.length > 500) {
+            throw new Error("Invalid brand logo — must be an https image URL for a listed brand");
+          }
+        }
+      }
+
+      // Step details — up to 10 × { title ≤40, minutes 1–120, description ≤160, https image }.
+      if (item.stepDetails !== undefined && item.stepDetails !== null) {
+        if (!Array.isArray(item.stepDetails) || item.stepDetails.length > 10) {
+          throw new Error("Invalid stepDetails — up to 10 steps");
+        }
+        for (const st of item.stepDetails) {
+          const t = typeof st?.title === "string" ? st.title.trim() : "";
+          if (!t || t.length > 40) throw new Error("Each step needs a title of up to 40 characters");
+          if (st.minutes !== undefined && st.minutes !== null && st.minutes !== "") {
+            const m = Number(st.minutes);
+            if (!Number.isInteger(m) || m < 1 || m > 120) throw new Error("Step time must be a whole number from 1 to 120 minutes");
+          }
+          if (st.description !== undefined && st.description !== null && (typeof st.description !== "string" || st.description.trim().length > 160)) {
+            throw new Error("Step description cannot exceed 160 characters");
+          }
+          if (st.imageUrl !== undefined && st.imageUrl !== null && st.imageUrl !== "" &&
+              (typeof st.imageUrl !== "string" || !/^https:\/\/\S+$/.test(st.imageUrl.trim()) || st.imageUrl.length > 500)) {
+            throw new Error("Invalid step photo — must be an https image URL");
+          }
+        }
+      }
+
+      // Tagline (service sub-heading) — optional string, max 80 chars.
+      if (item.tagline !== undefined && item.tagline !== null) {
+        if (typeof item.tagline !== "string") {
+          throw new Error("Invalid tagline — must be text");
+        }
+        if (item.tagline.trim().length > 80) {
+          throw new Error("Tagline cannot exceed 80 characters");
+        }
+      }
+
+      const existing = item._id && existingById.get(item._id.toString());
+
+      // F-2 — field absent (undefined) on an existing service → keep
+      // the stored value. An explicit null still clears a grace
+      // override (the edit form sends null when the owner blanks it).
+      // New services keep the original defaults.
+      const keep = (field, fallback) => {
+        if (item[field] !== undefined) return item[field];
+        if (existing && existing[field] !== undefined) return existing[field];
+        return fallback;
+      };
+
       const name = item.name.trim().toLowerCase();
       const category = item.category
         ? item.category.trim().toUpperCase()
@@ -637,18 +864,28 @@ export const saveServices = async (req, res) => {
 
         price: Math.round(item.price),
 
+        // MRP: same F-2 rule — omitted (older apps) keeps the stored value,
+        // null clears it. A kept MRP that is no longer above the new price
+        // is dropped so a "discount" can never show a negative/zero %.
+        originalPrice: (() => {
+          const v = keep("originalPrice", null);
+          if (v === null || v === undefined) return null;
+          const mrp = Math.round(Number(v));
+          return mrp > Math.round(item.price) ? mrp : null;
+        })(),
+
         duration: item.duration,
 
-        buffer: item.buffer ?? 5,
-        bufferMin: item.bufferMin ?? 5,
-        bufferMax: item.bufferMax ?? 15,
+        buffer:    keep("buffer", 5) ?? 5,
+        bufferMin: keep("bufferMin", 5) ?? 5,
+        bufferMax: keep("bufferMax", 15) ?? 15,
 
         // Booking Engine V2 — Phase 5 — optional per-service grace
         // override. null means "no override — jobs fall back to the
         // platform-wide default." Never a fixed default here, unlike
         // buffer above — there is no sane single number to assume.
-        autoCompleteGraceMinutes: item.autoCompleteGraceMinutes ?? null,
-        autoNoShowGraceMinutes:   item.autoNoShowGraceMinutes   ?? null,
+        autoCompleteGraceMinutes: keep("autoCompleteGraceMinutes", null) ?? null,
+        autoNoShowGraceMinutes:   keep("autoNoShowGraceMinutes",   null) ?? null,
 
         category,
 
@@ -663,6 +900,47 @@ export const saveServices = async (req, res) => {
 
         description: item.description || "",
 
+        // Same F-2 rule: omitted (older apps) → keep the stored tagline;
+        // "" or null → clear it.
+        tagline: (keep("tagline", "") ?? "").trim(),
+
+        // About-tile icon: omitted keeps the stored choice; ""/null = automatic.
+        aboutIcon: keep("aboutIcon", "") ?? "",
+
+        // About photo: omitted keeps the stored one; ""/null removes it.
+        aboutImage: (keep("aboutImage", null) || "").trim() || null,
+
+        // Need to Know lists: omitted (older apps) keeps the stored points;
+        // [] clears them. Trimmed, blank and duplicate points dropped.
+        ...Object.fromEntries(["preCare", "postCare", "safetyNotes"].map((f) => {
+          const seen = new Set();
+          const list = (keep(f, []) || []).map((x) => String(x).trim()).filter((x) => x && !seen.has(x.toLowerCase()) && seen.add(x.toLowerCase()));
+          return [f, list];
+        })),
+
+        // Brand logos: omitted keeps the stored list; entries for brands no
+        // longer in brandsUsed are dropped (no stale logos).
+        brandLogos: (() => {
+          const list = keep("brandLogos", []) || [];
+          const current = new Set((Array.isArray(item.brandsUsed) ? item.brandsUsed : []).map((b) => String(b).trim()));
+          const seen = new Set();
+          return list
+            .map((e) => ({ brand: String(e.brand || "").trim(), logoUrl: String(e.logoUrl || "").trim() }))
+            .filter((e) => e.brand && e.logoUrl && current.has(e.brand) && !seen.has(e.brand) && seen.add(e.brand));
+        })(),
+
+        // Benefit icons: omitted keeps the stored list. Entries for benefits
+        // that no longer exist are dropped, so a renamed/removed benefit never
+        // carries a stale icon (and the list stays small).
+        benefitIcons: (() => {
+          const list = keep("benefitIcons", []) || [];
+          const current = new Set((Array.isArray(item.benefits) ? item.benefits : []).map((b) => String(b).trim()));
+          const seen = new Set();
+          return list
+            .map((e) => ({ benefit: String(e.benefit || "").trim(), icon: e.icon }))
+            .filter((e) => e.benefit && current.has(e.benefit) && !seen.has(e.benefit) && seen.add(e.benefit));
+        })(),
+
         benefits: Array.isArray(item.benefits)
           ? item.benefits
           : [],
@@ -675,15 +953,39 @@ export const saveServices = async (req, res) => {
           ? item.brandsUsed
           : [],
 
-        steps: Array.isArray(item.steps)
-          ? item.steps
-          : [],
+        // Steps: a new app sends stepDetails (titles mirrored into `steps`).
+        // An older app sends only `steps` → rebuild details from those titles,
+        // keeping the stored time/description/photo of any step whose title
+        // still matches, so an old app never wipes them.
+        ...(() => {
+          const clean = (st) => {
+            const m = st.minutes === "" || st.minutes === null || st.minutes === undefined ? null : Number(st.minutes);
+            return {
+              title: String(st.title).trim(),
+              minutes: m,
+              description: typeof st.description === "string" ? st.description.trim() : "",
+              imageUrl: typeof st.imageUrl === "string" && st.imageUrl.trim() ? st.imageUrl.trim() : null,
+            };
+          };
+          if (Array.isArray(item.stepDetails)) {
+            const details = item.stepDetails.map(clean);
+            return { stepDetails: details, steps: details.map((d) => d.title) };
+          }
+          const titles = (Array.isArray(item.steps) ? item.steps : []).map((t) => String(t).trim()).filter(Boolean);
+          const stored = (existing && Array.isArray(existing.stepDetails)) ? existing.stepDetails : [];
+          const details = titles.map((t) => {
+            const old = stored.find((d) => d && d.title === t);
+            return old ? clean(old) : { title: t, minutes: null, description: "", imageUrl: null };
+          });
+          return { steps: titles, stepDetails: details };
+        })(),
 
         resultsDurationText:
           item.resultsDurationText || "",
 
+        // Gallery: trimmed, duplicates removed, order kept.
         images: Array.isArray(item.images)
-          ? item.images
+          ? [...new Set(item.images.map((u) => String(u).trim()))]
           : [],
 
         beforeAfterImages: Array.isArray(item.beforeAfterImages)
@@ -691,6 +993,16 @@ export const saveServices = async (req, res) => {
           : [],
 
         introVideo: item.introVideo || null,
+
+        // Intro length: omitted keeps the stored value; no video → null.
+        introVideoSeconds: item.introVideo ? (keep("introVideoSeconds", null) ?? null) : null,
+
+        // Step videos: omitted (older apps) keeps the stored list.
+        stepVideos: (keep("stepVideos", []) || []).map((v) => ({
+          title: String(v.title).trim(),
+          url: String(v.url).trim(),
+          durationSeconds: v.durationSeconds == null ? null : Number(v.durationSeconds),
+        })),
 
         // Auto-generated, never taken from the request — owners
         // manually entering tags is a spam vector (see model note).
@@ -700,8 +1012,6 @@ export const saveServices = async (req, res) => {
 
         updatedBy: ownerId,
       };
-
-      const existing = item._id && existingById.get(item._id.toString());
 
       if (existing) {
         keptIds.add(existing._id.toString());
@@ -725,9 +1035,13 @@ export const saveServices = async (req, res) => {
     // it frees up the unique {salonId,name} slot so the name
     // can be reused by a future service.
     //////////////////////////////////////////////////////
+    // F-1 — an INACTIVE service missing from the payload is only
+    // deleted when the client declared it sent the full catalogue
+    // (includesInactive). Otherwise it is kept untouched.
     const removedIds = existingServices
-      .map((s) => s._id.toString())
-      .filter((id) => !keptIds.has(id));
+      .filter((s) => !keptIds.has(s._id.toString()))
+      .filter((s) => includesInactive || s.isActive !== false)
+      .map((s) => s._id.toString());
 
     if (removedIds.length > 0) {
       await Service.updateMany(
@@ -1652,6 +1966,11 @@ export const getReview = async (req, res) => {
     const ownerId = req.user?._id;
     const { salonId } = req.query;
 
+    // F-1 — opt-in, sent only by the Services catalogue screen. Without
+    // it this endpoint behaves exactly as before for every other caller
+    // (Staff, Chairs, onboarding review, readiness): active services only.
+    const includeInactive = req.query?.includeInactive === "true";
+
     //////////////////////////////////////////////////////
     // 🔒 AUTH CHECK
     //////////////////////////////////////////////////////
@@ -1664,8 +1983,20 @@ export const getReview = async (req, res) => {
 
     //////////////////////////////////////////////////////
     // 🔍 GET SALON (SAFE + LEAN)
+    // Services-catalogue mode (includeInactive) uses the F-3 resolver:
+    // verified salonId or the owner's only salon, never a guess.
     //////////////////////////////////////////////////////
-    const salon = await Salon.findOne(buildOnboardingSalonFilter({ ownerId, salonId }))
+    let salonFilter = buildOnboardingSalonFilter({ ownerId, salonId });
+
+    if (includeInactive) {
+      const resolved = await resolveServicesSalonFilter({ ownerId, salonId });
+      if (resolved.error === "AMBIGUOUS") {
+        return res.status(409).json(AMBIGUOUS_SALON_BODY);
+      }
+      salonFilter = resolved.filter || { _id: null };
+    }
+
+    const salon = await Salon.findOne(salonFilter)
       .lean();
 
     if (!salon || !salon._id) {
@@ -1679,9 +2010,16 @@ export const getReview = async (req, res) => {
     // 🔥 FETCH RELATED DATA (PARALLEL + OPTIMIZED)
     //////////////////////////////////////////////////////
     const [services, staff, media, chairs] = await Promise.all([
-      Service.find({ salonId: salon._id, isDeleted: false, isActive: true })
+      Service.find(
+        includeInactive
+          ? { salonId: salon._id, isDeleted: false }
+          : { salonId: salon._id, isDeleted: false, isActive: true }
+      )
+        // F-2 — isActive + bufferMin/bufferMax + both grace overrides
+        // added (additive) so the edit form opens with the real stored
+        // values instead of blanks that would be saved back as null.
         .select(
-        "_id name price duration buffer category bookingCount description benefits suitableFor brandsUsed steps resultsDurationText thumbnailImage images beforeAfterImages introVideo applicableFor isFeatured"
+        "_id name price duration buffer bufferMin bufferMax autoCompleteGraceMinutes autoNoShowGraceMinutes isActive category bookingCount description tagline originalPrice aboutIcon aboutImage benefitIcons stepDetails brandLogos preCare postCare safetyNotes benefits suitableFor brandsUsed steps resultsDurationText thumbnailImage images beforeAfterImages introVideo introVideoSeconds stepVideos applicableFor isFeatured"
         )
         .sort({ createdAt: 1 })
         .lean(),
