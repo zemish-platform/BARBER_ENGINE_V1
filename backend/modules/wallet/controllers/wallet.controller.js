@@ -30,7 +30,8 @@ import WalletLedger from "../../../models/WalletLedger.js";
 import GenericPayoutRequest from "../../payout/models/GenericPayoutRequest.js";
 import { requestGenericPayout } from "../../payout/services/GenericPayoutRequestService.js";
 import { resolveWalletIdentityForUser } from "../services/walletIdentityResolver.service.js";
-import { successResponse, Errors } from "../../../utils/response.js";
+import { AppError, successResponse, Errors } from "../../../utils/response.js";
+import { PAYOUT_ENTITY_TYPE } from "../../payout/constants/genericPayoutRequest.constants.js";
 
 const paginationParams = (req) => {
   const page = Math.max(parseInt(req.query.page ?? 1, 10), 1);
@@ -91,6 +92,22 @@ export const requestPayoutHandler = async (req, res, next) => {
   try {
     const identity = await resolveWalletIdentityForUser(req.user);
     if (!identity) return next(Errors.notFound("No wallet found for this account"));
+
+    // KYC Phase 1 (P0 payout security) — ONE salon payout path. Salon
+    // owners withdraw only through POST /api/payouts/withdraw (the path
+    // the Salon Partner App uses: admin-approved, territory-scoped). This
+    // generic route auto-dispatches with no admin step, so leaving it
+    // open for SALON wallets would be a second, weaker way to move a
+    // salon's money. Field Agent / Territory Partner wallets are
+    // unchanged here; every role is still gated by the central
+    // eligibility engine inside requestGenericPayout and at dispatch.
+    if (identity.entityType === PAYOUT_ENTITY_TYPE.SALON) {
+      return next(new AppError(
+        "Salon payouts are requested from the Wallet screen (POST /api/payouts/withdraw)",
+        403,
+        "SALON_PAYOUT_PATH_NOT_ALLOWED"
+      ));
+    }
 
     const { amountInPaise, idempotencyKey } = req.body;
     const triggeredBy = identity.entityType === "SALON" ? "OWNER" : "FIELD_AGENT";

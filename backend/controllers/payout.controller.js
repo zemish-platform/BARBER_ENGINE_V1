@@ -9,17 +9,19 @@ import PayoutRequest, { PAYOUT_STATUS, OPEN_PAYOUT_STATUSES } from "../models/Pa
 import Salon from "../models/Salon.js";
 import WalletBalanceService from "../services/WalletBalanceService.js";
 import WalletLedger from "../models/WalletLedger.js";
-import KYC from "../modules/kyc/models/KYC.js";
+import { APPLICANT_TYPE } from "../modules/kyc/constants/kyc.constants.js";
+import { bankSnapshotFromKyc, checkPayoutEligibilityForUser } from "../modules/payout/services/payoutKycResolver.service.js";
+import { dispatchSalonPayoutAfterRequest } from "../modules/payout/services/salonCashfreePayout.service.js";
+import { assertMeetsPayoutMinimum, getActivePayoutMinimum } from "../modules/fieldAgent/services/commercialPolicy.service.js";
 import NotificationService from "../services/NotificationService.js";
 import { NOTIFICATION_EVENTS } from "../modules/notifications/constants/notificationEvents.constants.js";
-import { Errors, successResponse } from "../utils/response.js";
+import { AppError, Errors, successResponse } from "../utils/response.js";
 
 // ✅ Fix — SalonEarnings import REMOVED (unused)
 // All wallet operations go through WalletBalanceService only
 
 const isValidId     = (id) => mongoose.Types.ObjectId.isValid(id);
 const p2            = (v)  => Math.round(v ?? 0) / 100;
-const MIN_PAISE     = 10000; // ₹100 minimum withdrawal
 
 // ─── Salon-Ambiguity Guard (getWallet/requestWithdrawal/
 //      getPayoutHistory/getLedger) ───────────────────────
@@ -82,6 +84,13 @@ export const getWallet = async (req, res, next) => {
       salonId: salon._id,
       status:  { $in: OPEN_PAYOUT_STATUSES },
     }).lean();
+    // KYC Phase 1 — what the Wallet screen needs to explain a blocked
+    // withdrawal: the central minimum and the central KYC decision (reason
+    // codes only, never any KYC value).
+    const [minimum, eligibility] = await Promise.all([
+      getActivePayoutMinimum().catch(() => null),
+      checkPayoutEligibilityForUser({ ownerUserId: ownerId, applicantType: APPLICANT_TYPE.OWNER }),
+    ]);
 
     return successResponse(res, {
       message: "Wallet fetched",
@@ -107,6 +116,13 @@ export const getWallet = async (req, res, next) => {
         lastPayoutAt:                wallet?.lastPayoutAt ?? null,
         lastPayoutAmountInPaise:     wallet?.lastPayoutAmountInPaise ?? 0,
         lastPayoutAmountInRupees:    p2(wallet?.lastPayoutAmountInPaise),
+
+        minimumPayoutInPaise:        minimum?.minimumPayoutInPaise ?? null,
+        payoutsAvailable:            minimum !== null,
+        payoutKyc: {
+          eligible: eligibility.eligible,
+          reasons:  eligibility.reasons,
+        },
 
         openPayoutRequest: openPayout ? {
           id:             openPayout._id,
@@ -145,20 +161,24 @@ export const requestWithdrawal = async (req, res, next) => {
       return payoutSalonErrorResponse(res, err);
     }
 
-    // ✅ Wallet Phase 3C — bank verification gate. Reuses the existing
-    // KYC.verification.bank.verified field (set only via the admin
-    // PATCH .../verify-bank action) as the sole source of truth — no
-    // new field, no new status value, no new model. Covers all of:
-    // no KYC record, no bank submitted, bank pending, bank rejected —
-    // every one of those leaves verification.bank.verified !== true.
-    const kyc = await KYC.findOne({ ownerId, isDeleted: { $ne: true } })
-      .select("verification.bank.verified")
-      .session(session)
-      .lean();
-
-    if (kyc?.verification?.bank?.verified !== true) {
+    // KYC Phase 1 (P0 payout security) — the central payout-eligibility
+    // engine replaces the old bank-flag-only check: overall KYC must be
+    // VERIFIED and unexpired, and PAN + Aadhaar + Bank + Face + Liveness
+    // must each be genuinely verified (modules/payout/services/
+    // payoutKycResolver.service.js). Read inside this transaction.
+    const eligibility = await checkPayoutEligibilityForUser({
+      ownerUserId: ownerId,
+      applicantType: APPLICANT_TYPE.OWNER,
+      session,
+    });
+    if (!eligibility.eligible) {
       await session.abortTransaction();
-      return next(Errors.forbidden("Your bank account must be verified before you can request a withdrawal. Please complete KYC bank verification first."));
+      return next(new AppError(
+        "Payout is not allowed until your KYC verification is complete",
+        403,
+        "PAYOUT_KYC_INELIGIBLE",
+        { reasons: eligibility.reasons }
+      ));
     }
 
     const { amountInPaise } = req.body;
@@ -167,9 +187,13 @@ export const requestWithdrawal = async (req, res, next) => {
       await session.abortTransaction();
       return next(Errors.badRequest("amountInPaise must be a positive integer"));
     }
-    if (amountInPaise < MIN_PAISE) {
+    // KYC Phase 1 — central minimum (published commercial policy), same
+    // setting for every payout role; fails safe when no policy exists.
+    try {
+      await assertMeetsPayoutMinimum(amountInPaise, { session });
+    } catch (err) {
       await session.abortTransaction();
-      return next(Errors.badRequest(`Minimum withdrawal is ₹${MIN_PAISE / 100}`));
+      return next(err);
     }
 
     // Check no open payout
@@ -188,6 +212,9 @@ export const requestWithdrawal = async (req, res, next) => {
       salonId:       salon._id,
       amountInPaise,
       status:        PAYOUT_STATUS.REQUESTED,
+      // KYC Phase 1 — the verified KYC beneficiary, captured server-side
+      // (never from the client); dispatch re-checks it still matches.
+      bankSnapshot:  bankSnapshotFromKyc(eligibility.kyc),
     }], { session });
 
     // ✅ Fix — hold() now has real entityId (payout._id)
@@ -225,13 +252,22 @@ export const requestWithdrawal = async (req, res, next) => {
       meta:          { payoutId: payout._id, amountInPaise },
     });
 
+    // KYC Phase 1 — automatic Cashfree payout (when Auto Payout is ON and
+    // Cashfree Payouts is configured): re-checks central eligibility and
+    // the verified beneficiary, then sends. Never throws; otherwise the
+    // request simply waits for the existing admin (manual UTR) approval.
+    const dispatch = await dispatchSalonPayoutAfterRequest(payout._id);
+    const current = await PayoutRequest.findById(payout._id).select("status failureReason").lean();
+
     return successResponse(res, {
       message: "Withdrawal request submitted",
       data: {
         payoutId:       payout._id,
         amountInPaise,
         amountInRupees: p2(amountInPaise),
-        status:         PAYOUT_STATUS.REQUESTED,
+        status:         current?.status ?? PAYOUT_STATUS.REQUESTED,
+        automatic:      dispatch.dispatched === true,
+        failureReason:  current?.failureReason ?? null,
       },
     });
   } catch (err) {

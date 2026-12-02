@@ -113,6 +113,12 @@ export const fieldAgentKycDocumentRateLimiter = rateLimit({
 // financial/rate cost, unlike the two limiters above.
 export const fieldAgentKycProviderRateLimiter = rateLimit({
   ...baseConfig,
+  // KYC Phase 1 — counted per user PER ENDPOINT. One shared counter made
+  // the legitimate full flow impossible: PAN + Aadhaar OTP send + verify +
+  // Bank + Face + Liveness is six provider calls, so the sixth was always
+  // refused. Still 5 billed attempts per hour on each check. Shared by the
+  // Field Agent and Salon Owner KYC routes.
+  keyGenerator: (req) => `${baseConfig.keyGenerator(req)}:${req.baseUrl}${req.path}`,
   windowMs: 60 * 60 * 1000, // 1 hour
   max: 5,
   message: {

@@ -64,8 +64,9 @@ import FieldAgentPayoutRequest, {
 } from "../models/FieldAgentPayoutRequest.js";
 import { AUDIT_ACTOR_TYPE, AUDIT_ACTION, AUDIT_ENTITY_TYPE } from "../constants/fieldAgent.constants.js";
 import { EARNING_CREDIT_OUTCOME } from "../constants/fieldAgentEarning.constants.js";
-import KYC from "../../kyc/models/KYC.js";
 import { APPLICANT_TYPE } from "../../kyc/constants/kyc.constants.js";
+import { assertPayoutEligibilityForUser, assertPayoutSnapshotMatchesVerifiedBank, bankSnapshotFromKyc, bankSnapshotMatchesVerifiedBank, checkPayoutEligibilityForUser } from "../../payout/services/payoutKycResolver.service.js";
+import { assertMeetsPayoutMinimum, getActivePayoutMinimum } from "./commercialPolicy.service.js";
 import WalletBalanceService from "../../../services/WalletBalanceService.js";
 import {
   FIELD_AGENT_WALLET_ENTITY_TYPE,
@@ -74,7 +75,6 @@ import {
 } from "./fieldAgentWalletBridge.service.js";
 import { selectPayoutProvider } from "./fieldAgentAutoPayout.service.js";
 
-export const MIN_WITHDRAWAL_PAISE = 50000; // ₹500 — FA-P4-C Step 1 (was ₹100 in FA-14)
 const MAX_ATTEMPTS = 3;
 const DUPLICATE_KEY_ERROR_CODE = 11000;
 
@@ -135,32 +135,51 @@ const assertFieldAgentEligibleForPayout = async (fieldAgent, session) => {
  * number — only the already-masked value KYC.js itself stores.
  */
 const resolveVerifiedBankSnapshot = async (fieldAgent, session) => {
-  const kyc = await KYC.findOne({
-    ownerId: fieldAgent.userRef,
+  // KYC Phase 1 (P0 payout security) — the central payout-eligibility
+  // engine (overall KYC VERIFIED + unexpired, PAN/Aadhaar/Bank/Face/
+  // Liveness genuinely verified, bank still the verified one) replaces
+  // the old penny-drop-only check. Same rules as every other payout role.
+  const { kyc } = await assertPayoutEligibilityForUser({
+    ownerUserId: fieldAgent.userRef,
     applicantType: APPLICANT_TYPE.FIELD_AGENT,
-    isDeleted: { $ne: true },
-  })
-    .select("bank")
-    .session(session || null)
-    .lean();
-
-  if (!kyc || !kyc.bank) {
-    throw Errors.forbidden("Bank KYC details are not available for this Field Agent");
-  }
-  if (kyc.bank.pennyDropStatus !== "SUCCESS") {
-    throw Errors.forbidden("Bank account is not verified yet");
-  }
-  if (!kyc.bank.accountHolder || !kyc.bank.maskedAccount || !kyc.bank.ifsc) {
-    throw Errors.forbidden("Bank details are incomplete");
-  }
-
-  return {
-    accountHolder: kyc.bank.accountHolder,
-    maskedAccount: kyc.bank.maskedAccount,
-    ifsc:          kyc.bank.ifsc,
-    bankName:      kyc.bank.bankName || null,
-  };
+    session,
+  });
+  return bankSnapshotFromKyc(kyc);
 };
+
+/**
+ * Fresh central eligibility check for an existing payout request, used
+ * by the admin approve and retry paths immediately before money can
+ * move. Throws AppError 403 PAYOUT_KYC_INELIGIBLE (errors.reasons).
+ */
+// KYC bank-change policy — when releasing an existing request (approve /
+// retry) pass its bankSnapshot: it must still be the current verified
+// bank, or 409 PAYOUT_BANK_CHANGED (checked before any provider choice
+// or status change, so neither Cashfree nor the MANUAL path can pay it).
+const assertFieldAgentPayoutEligible = async (fieldAgentRef, session, bankSnapshot) => {
+  const fieldAgent = await FieldAgent.findById(fieldAgentRef).select("userRef").session(session || null).lean();
+  const { kyc } = await assertPayoutEligibilityForUser({
+    ownerUserId: fieldAgent?.userRef ?? null,
+    applicantType: APPLICANT_TYPE.FIELD_AGENT,
+    session,
+  });
+  if (bankSnapshot !== undefined) assertPayoutSnapshotMatchesVerifiedBank(kyc, bankSnapshot);
+};
+
+// Bank-change policy (M1/M2) — the agent's central KYC record (loaded by
+// the central resolver; eligibility itself is not required here), used
+// only to compare a request's bankSnapshot with the CURRENT verified bank.
+const loadFieldAgentKyc = async (fieldAgentRef, session) => {
+  const fieldAgent = await FieldAgent.findById(fieldAgentRef).select("userRef").session(session || null).lean();
+  const { kyc } = await checkPayoutEligibilityForUser({
+    ownerUserId: fieldAgent?.userRef ?? null,
+    applicantType: APPLICANT_TYPE.FIELD_AGENT,
+    session,
+  });
+  return kyc;
+};
+// Statuses in which an admin can still pay / approve / retry a request.
+const PAYABLE_STATUSES = [FIELD_AGENT_PAYOUT_STATUS.REQUESTED, FIELD_AGENT_PAYOUT_STATUS.PROCESSING, FIELD_AGENT_PAYOUT_STATUS.FAILED];
 
 // ─────────────────────────────────────────────────────────────────
 // AVAILABLE BALANCE (pure, read-only aggregation)
@@ -234,20 +253,25 @@ export const getMyWalletSummary = async (userId) => {
   const fieldAgent = await FieldAgent.findOne({ userRef: userId }).select("_id").lean();
   if (!fieldAgent) throw Errors.notFound("Field Agent profile not found");
 
-  const [wallet, unbridged, openPayout, bankAccountSnapshot] = await Promise.all([
+  // KYC Phase 6 — the central payout resolver decides once; the same
+  // decision gives the reasons (shown to the agent) and the verified
+  // beneficiary snapshot. No separate eligibility logic here.
+  const [wallet, unbridged, openPayout, eligibility] = await Promise.all([
     WalletBalanceService.getWallet(walletOwner(fieldAgent._id)),
     findUnbridgedEarnings(fieldAgent._id),
     FieldAgentPayoutRequest.exists({ fieldAgentRef: fieldAgent._id, isOpen: true }),
-    resolveVerifiedBankSnapshot({ userRef: userId }, null).catch(() => null),
+    checkPayoutEligibilityForUser({ ownerUserId: userId, applicantType: APPLICANT_TYPE.FIELD_AGENT }),
   ]);
+  const bankAccountSnapshot = eligibility.eligible ? bankSnapshotFromKyc(eligibility.kyc) : null;
 
   const unbridgedInPaise = unbridged.reduce((sum, r) => sum + r.creditedAmountInPaise, 0);
 
   return {
     availableBalance:    (wallet?.availableBalanceInPaise || 0) + unbridgedInPaise,
-    minimumPayout:       MIN_WITHDRAWAL_PAISE,
-    bankAccountSnapshot, // null until KYC bank details are penny-drop verified
+    minimumPayout:       await getActivePayoutMinimum().then((p) => p.minimumPayoutInPaise, () => null),
+    bankAccountSnapshot, // null until the central payout eligibility passes
     hasPendingRequest:   !!openPayout,
+    payoutKyc:           { eligible: eligibility.eligible, reasons: eligibility.reasons },
   };
 };
 
@@ -262,9 +286,8 @@ export const createWithdrawalRequest = async ({ userId, amountInPaise, idempoten
   if (!Number.isInteger(amountInPaise) || amountInPaise <= 0) {
     throw Errors.badRequest("amountInPaise must be a positive whole number of paise");
   }
-  if (amountInPaise < MIN_WITHDRAWAL_PAISE) {
-    throw Errors.badRequest(`Minimum withdrawal is ₹${MIN_WITHDRAWAL_PAISE / 100}`);
-  }
+  // KYC Phase 1 — central minimum (published commercial policy).
+  await assertMeetsPayoutMinimum(amountInPaise);
 
   let lastErr = null;
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -563,6 +586,16 @@ export const getPayoutDetailForAdmin = async ({ admin, payoutId }) => {
   }
   const payout = await FieldAgentPayoutRequest.findById(payoutId).populate(ADMIN_POPULATE_FIELD_AGENT).lean();
   if (!payout) throw Errors.notFound("Payout request not found");
+  // Bank-change policy (M2) — tell the admin, before any manual payment,
+  // whether this request's bank is still the agent's verified bank (same
+  // central rule the release guards enforce). Never returns bank secrets.
+  if (PAYABLE_STATUSES.includes(payout.status)) {
+    const kyc = await loadFieldAgentKyc(payout.fieldAgentRef?._id ?? payout.fieldAgentRef, null);
+    const matches = bankSnapshotMatchesVerifiedBank(kyc, payout.bankSnapshot ?? null);
+    payout.bankCheck = { snapshotMatchesVerifiedBank: matches, bankChangedSinceRequest: !matches };
+  } else {
+    payout.bankCheck = null;
+  }
   return payout;
 };
 
@@ -594,6 +627,11 @@ export const approvePayout = async ({ admin, payoutId }) => {
     if (payout.status !== FIELD_AGENT_PAYOUT_STATUS.REQUESTED) {
       throw Errors.conflict(`Cannot approve — current status is ${payout.status}`);
     }
+    // KYC Phase 1 — fresh eligibility at approval (KYC may have been
+    // rejected/expired since the request); nothing moves if it fails.
+    // Bank-change policy — and the request's bank must still be the
+    // verified one (otherwise the MANUAL fallback could pay the old bank).
+    await assertFieldAgentPayoutEligible(payout.fieldAgentRef, session, payout.bankSnapshot ?? null);
 
     const fromStatus = payout.status;
     payout.status     = FIELD_AGENT_PAYOUT_STATUS.PROCESSING;
@@ -717,6 +755,16 @@ export const recordManualPayoutResult = async ({ admin, payoutId, success, utr, 
     if (!FIELD_AGENT_PAYOUT_TRANSITIONS[payout.status]?.includes(targetStatus)) {
       throw Errors.conflict(`Cannot record ${targetStatus} — current status is ${payout.status}`);
     }
+    // M1 + revocation race — a manual payment may only be recorded as PAID
+    // while the agent is STILL payout-eligible (central resolver: KYC
+    // VERIFIED, unexpired, all checks current — else 403
+    // PAYOUT_KYC_INELIGIBLE) AND the request's bank is still the verified
+    // bank (else 409 PAYOUT_BANK_CHANGED). Same guard as approve / retry.
+    // On refusal nothing is written and no funds move (the transaction
+    // aborts); recording a FAILED result stays allowed.
+    if (success) {
+      await assertFieldAgentPayoutEligible(payout.fieldAgentRef, session, payout.bankSnapshot ?? null);
+    }
 
     const fromStatus = payout.status;
     payout.status         = targetStatus;
@@ -783,6 +831,9 @@ export const retryFailedPayout = async ({ admin, payoutId }) => {
     if (payout.payoutProvider === FIELD_AGENT_PAYOUT_PROVIDER.CASHFREE || payout.fundsReleased) {
       throw Errors.conflict("This payout failed automatically and its funds were returned to the agent — it cannot be retried; the agent can request a new withdrawal");
     }
+    // KYC Phase 1 — a retry re-sends money: check eligibility again.
+    // Bank-change policy — never to a bank that is no longer verified.
+    await assertFieldAgentPayoutEligible(payout.fieldAgentRef, session, payout.bankSnapshot ?? null);
 
     payout.status        = FIELD_AGENT_PAYOUT_STATUS.PROCESSING;
     payout.failureReason = null;

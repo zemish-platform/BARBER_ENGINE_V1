@@ -10,100 +10,71 @@
  */
 
 import express from "express";
-import multer from "multer";
-import cloudinary from "../../../config/cloudinary.js";
+import { idempotency } from "../../../middlewares/idempotency.middleware.js";
+import {
+  fieldAgentKycDocumentRateLimiter as kycDocumentRateLimiter,
+  fieldAgentKycProviderRateLimiter as kycProviderRateLimiter,
+  fieldAgentKycSubmissionRateLimiter as kycSubmissionRateLimiter,
+} from "../../../middlewares/rateLimit.middleware.js";
 import { requireRole } from "../../../middlewares/role.middleware.js";
+import { validate } from "../../../middlewares/validate.middleware.js";
 import {
     getMyKYC,
     submitBankHandler,
     submitIdentityHandler,
     submitKYCHandler,
     uploadDocumentHandler,
+    verifyOwnerAadhaarCompleteHandler,
+    verifyOwnerAadhaarInitiateHandler,
+    verifyOwnerBankHandler,
+    verifyOwnerFaceMatchHandler,
+    verifyOwnerLivenessHandler,
+    verifyOwnerPANHandler,
 } from "../controllers/ownerKyc.controller.js";
+import { kycDocumentUploadMiddlewares } from "../services/kycDocumentStorage.service.js";
+import { validateDocumentKey } from "../validators/ownerKyc.validator.js";
+// Request-body shapes are identical for owner and Field Agent self-serve
+// verification — reuse the existing Joi schemas, never a second copy.
+import { fieldAgentKycSchemas as verifySchemas } from "../validators/fieldAgentKyc.validator.js";
 
 const router = express.Router();
 
-// ─── Role Lock ──────────────────────────────────────────────
-// protect() already applied at the app.js mount level (same convention
-// as /api/payments, /api/payouts). Only the role check happens here,
-// matching salon.routes.js's ownerRouter.use(requireRole("OWNER")) pattern.
 router.use(requireRole("OWNER"));
 
-// ─── Multer (memory storage) — same base config as user.routes.js,
-// plus a strict MIME allowlist (PAN India security hardening — a
-// renamed .exe/.zip/.js must not pass just because it was sent in an
-// image-upload field). PDF intentionally NOT allowed yet — see the
-// resource_type:"image" note below; this stays image-only until PDF
-// support is deliberately added as its own change.
-const ALLOWED_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"];
-
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits:  { fileSize: 5 * 1024 * 1024 }, // 5MB — same as profile photo upload
-  fileFilter: (req, file, cb) => {
-    if (ALLOWED_MIME_TYPES.includes(file.mimetype)) {
-      cb(null, true);
-    } else {
-      cb(new Error(`Only ${ALLOWED_MIME_TYPES.join(", ")} files are allowed`), false);
-    }
-  },
-});
+// KYC Phase 1 — the per-user rate limiters (keyed by req.user._id) and
+// the Redis Idempotency-Key middleware the Field Agent KYC routes
+// already use are reused here unchanged: no second implementation.
+//   submissions / uploads : 10 per minute per user
+//   provider calls (billed Cashfree checks): 5 per hour per user
 
 router.get("/", getMyKYC);
-router.post("/identity", submitIdentityHandler);
-router.post("/bank", submitBankHandler);
+router.post("/identity", kycSubmissionRateLimiter, idempotency, submitIdentityHandler);
+router.post("/bank", kycSubmissionRateLimiter, idempotency, submitBankHandler);
 
-// ─── Document Upload ────────────────────────────────────────
-// Inline multer + Cloudinary upload_stream — exact pattern copied from
-// routes/user.routes.js's /me/photo route (req.file → upload_stream →
-// req.cloudinaryUrl → next controller).
+// Document upload — PRIVATE Cloudinary storage (type "authenticated");
+// no URL is stored or returned. Key validated before any upload.
 router.post(
   "/documents/:documentType",
-  upload.single("document"),
-  async (req, res, next) => {
-    try {
-      if (!req.file) {
-        return res.status(400).json({ success: false, message: "No file uploaded" });
-      }
-
-      const result = await new Promise((resolve, reject) => {
-        // ✅ Defensive re-config right before use — reads process.env at
-        // call-time (long after server startup, guaranteed populated),
-        // rather than relying solely on config/cloudinary.js's
-        // module-load-time .config() call. That shared file calls
-        // cloudinary.config() once at import time; if it happened to be
-        // imported before server.js's dotenv.config() ran (the same
-        // ESM import-hoisting hazard fixed in encryption.service.js),
-        // the Cloudinary SDK would have cached an empty config for the
-        // lifetime of the process. Re-configuring here is cheap,
-        // idempotent, and makes this route immune to that ordering bug
-        // regardless of what import order produced it.
-        cloudinary.config({
-          cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-          api_key:    process.env.CLOUDINARY_API_KEY,
-          api_secret: process.env.CLOUDINARY_API_SECRET,
-        });
-
-        const stream = cloudinary.uploader.upload_stream(
-          { folder: `kyc/${req.params.documentType}`, resource_type: "image" },
-          (err, result) => (err ? reject(err) : resolve(result))
-        );
-        stream.end(req.file.buffer);
-      });
-
-      req.cloudinaryUrl = result.secure_url;
-      next();
-    } catch (err) {
-      console.error("❌ Cloudinary upload error (KYC document):", err.message || "Unknown error");
-      return res.status(500).json({
-        success: false,
-        message: "Document upload failed: " + (err.message || JSON.stringify(err)),
-      });
-    }
+  kycDocumentRateLimiter,
+  (req, res, next) => {
+    const errors = validateDocumentKey(req.params.documentType);
+    if (errors.length) return res.status(400).json({ success: false, message: errors.join(", ") });
+    return next();
   },
+  ...kycDocumentUploadMiddlewares((req) => `kyc/owner/${req.params.documentType}`),
   uploadDocumentHandler
 );
 
-router.post("/submit", submitKYCHandler);
+// ─── Self-serve automated verification (Cashfree Secure ID) ──────────
+// Same shared verification.service.js functions the Field Agent flow
+// and the admin flow use; results land on the SAME central KYC record.
+router.post("/verify/pan",       kycProviderRateLimiter, idempotency, validate(verifySchemas.verifyPan),       verifyOwnerPANHandler);
+router.post("/aadhaar/initiate", kycProviderRateLimiter, idempotency, validate(verifySchemas.aadhaarInitiate), verifyOwnerAadhaarInitiateHandler);
+router.post("/aadhaar/verify",   kycProviderRateLimiter, idempotency, validate(verifySchemas.aadhaarVerify),   verifyOwnerAadhaarCompleteHandler);
+router.post("/verify/bank",      kycProviderRateLimiter, idempotency, validate(verifySchemas.verifyBank),      verifyOwnerBankHandler);
+router.post("/verify/face",      kycProviderRateLimiter, idempotency, verifyOwnerFaceMatchHandler);
+router.post("/verify/liveness",  kycProviderRateLimiter, idempotency, verifyOwnerLivenessHandler);
+
+router.post("/submit", kycSubmissionRateLimiter, idempotency, submitKYCHandler);
 
 export default router;

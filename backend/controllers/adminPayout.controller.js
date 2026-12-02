@@ -15,11 +15,14 @@ import PayoutRequest, { PAYOUT_STATUS } from "../models/PayoutRequest.js";
 import Salon from "../models/Salon.js";
 import User from "../models/User.js";
 import KYC from "../modules/kyc/models/KYC.js";
+import { verifiedBeneficiaryName } from "../modules/kyc/services/bankHolderName.service.js";
 import WalletBalanceService from "../services/WalletBalanceService.js";
 import SettlementEngine from "../services/settlement/SettlementEngine.js";
 import NotificationService from "../services/NotificationService.js";
 import { NOTIFICATION_EVENTS } from "../modules/notifications/constants/notificationEvents.constants.js";
-import { Errors, successResponse } from "../utils/response.js";
+import { AppError, Errors, successResponse } from "../utils/response.js";
+import { assertPayoutSnapshotMatchesVerifiedBank, bankSnapshotMatchesVerifiedBank, checkPayoutEligibilityForEntity } from "../modules/payout/services/payoutKycResolver.service.js";
+import { PAYOUT_ENTITY_TYPE } from "../modules/payout/constants/genericPayoutRequest.constants.js";
 
 const isValidId = (id) => mongoose.Types.ObjectId.isValid(id);
 const p2        = (v)  => Math.round(v ?? 0) / 100;
@@ -111,6 +114,35 @@ export const approvePayout = async (req, res, next) => {
     if (payout.status !== PAYOUT_STATUS.REQUESTED) {
       await session.abortTransaction();
       return next(Errors.conflict(`Cannot approve — current status is ${payout.status}`));
+    }
+
+    // KYC Phase 1 (P0 payout security) — fresh central eligibility
+    // check at the moment of release. KYC can be rejected, expire or
+    // need re-verification after the owner requested the payout; if so
+    // nothing is settled, the request stays REQUESTED (funds stay held)
+    // and the admin sees exactly why — they may then reject it, which
+    // releases the hold through the existing reject path.
+    const eligibility = await checkPayoutEligibilityForEntity({
+      entityType: PAYOUT_ENTITY_TYPE.SALON,
+      entityId: payout.salonId,
+      session,
+    });
+    if (!eligibility.eligible) {
+      await session.abortTransaction();
+      return next(new AppError(
+        "Cannot approve — the salon owner's KYC no longer meets the payout requirements",
+        409,
+        "PAYOUT_KYC_INELIGIBLE",
+        { reasons: eligibility.reasons }
+      ));
+    }
+    // KYC bank-change policy — never release a request to a bank that is
+    // no longer the verified payout account (409 PAYOUT_BANK_CHANGED).
+    try {
+      assertPayoutSnapshotMatchesVerifiedBank(eligibility.kyc, payout.bankSnapshot);
+    } catch (bankErr) {
+      await session.abortTransaction();
+      return next(bankErr);
     }
 
     const { utr, adminNote } = req.body;
@@ -424,7 +456,9 @@ export const getPayoutDetail = async (req, res, next) => {
     const [owner, kyc, wallet] = await Promise.all([
       salon?.ownerId ? User.findById(salon.ownerId).select("name phone email").lean() : null,
       salon?.ownerId ? KYC.findOne({ ownerId: salon.ownerId })
-        .select("status bank.accountHolder bank.maskedAccount bank.ifsc bank.bankName verification.bank")
+        // bank.encryptedAccount is read ONLY for the server-side snapshot
+        // comparison below; it is never put in the response.
+        .select("status bank.accountHolder bank.maskedAccount bank.encryptedAccount bank.ifsc bank.bankName bank.verifiedHolder verification.bank")
         .lean() : null,
       WalletBalanceService.getWallet(payout.salonId),
     ]);
@@ -447,6 +481,21 @@ export const getPayoutDetail = async (req, res, next) => {
         createdAt:      payout.createdAt,
         updatedAt:      payout.updatedAt,
 
+        // KYC Phase 6 — the bank details THIS payout was requested to (the
+        // immutable snapshot; the name is the verified beneficiary name
+        // taken from the central KYC record when the request was made).
+        // Bank-change policy (M2) — is this request's bank still the
+        // owner's verified bank? (Same central rule as the approve guard.)
+        bankCheck: [PAYOUT_STATUS.REQUESTED, PAYOUT_STATUS.PROCESSING].includes(payout.status)
+          ? (() => { const m = !!kyc && bankSnapshotMatchesVerifiedBank(kyc, payout.bankSnapshot ?? null); return { snapshotMatchesVerifiedBank: m, bankChangedSinceRequest: !m }; })()
+          : null,
+        bankSnapshot: payout.bankSnapshot ? {
+          accountHolder: payout.bankSnapshot.accountHolder ?? null,
+          maskedAccount: payout.bankSnapshot.maskedAccount ?? null,
+          ifsc:          payout.bankSnapshot.ifsc          ?? null,
+          bankName:      payout.bankSnapshot.bankName      ?? null,
+        } : null,
+
         salon: salon ? {
           id:      salon._id,
           name:    salon.basicInfo?.shopName,
@@ -467,6 +516,9 @@ export const getPayoutDetail = async (req, res, next) => {
           bankVerificationStatus:  kyc.verification?.bank?.status ?? "NOT_SUBMITTED",
           bank: {
             accountHolder: kyc.bank?.accountHolder ?? null,
+            // Bank holder-name fix — the name the money is actually sent
+            // to (null until verified for the current account).
+            beneficiaryName: verifiedBeneficiaryName(kyc.bank ?? {}),
             maskedAccount: kyc.bank?.maskedAccount ?? null,
             ifsc:          kyc.bank?.ifsc ?? null,
             bankName:      kyc.bank?.bankName ?? null,

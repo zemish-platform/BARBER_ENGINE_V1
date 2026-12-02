@@ -39,7 +39,10 @@ export const CLAIM_EXPIRY_DAYS_MIN = 1;
 // this field existed, or the very first version ever, behaves exactly
 // as production does today until an admin explicitly changes it.
 export const MINIMUM_PAYOUT_MIN_PAISE = 100; // ₹1 floor — a zero minimum would defeat the setting's purpose
-export const DEFAULT_MINIMUM_PAYOUT_PAISE = 10000; // ₹100
+// KYC Phase 1 — locked business decision: ₹500 for every payout role.
+// Only the default for a NEW version created without a value; the live
+// value is the PUBLISHED version's minimumPayoutInPaise (Revenue Settings).
+export const DEFAULT_MINIMUM_PAYOUT_PAISE = 50000; // ₹500
 
 // obligations/performanceFactors/coverageRules are each a bounded
 // array of {key, description} — explicit, validated, structured data,

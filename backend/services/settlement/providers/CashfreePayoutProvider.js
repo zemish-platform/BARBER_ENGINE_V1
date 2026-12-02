@@ -87,9 +87,11 @@ const CashfreePayoutProvider = Object.freeze({
   name: CASHFREE_PROVIDER_NAME,
 
   /** @param {import("../PayoutProvider.js").PayoutProviderExecuteParams & {destination: {name,accountNumber,ifsc,phone}, fieldAgentId: *}} params */
-  execute: async ({ payout, destination }) => {
-    const transferId = buildTransferId(payout._id);
-    const beneficiaryId = buildBeneficiaryId({ fieldAgentId: payout.fieldAgentRef, accountNumber: destination.accountNumber, ifsc: destination.ifsc });
+  // `ids` (optional) lets another payout kind (Salon: SAP_/SAB_) reuse this
+  // provider unchanged; omitted → the original Field Agent ids (FAP_/FAB_).
+  execute: async ({ payout, destination, ids = null }) => {
+    const transferId = ids?.transferId ?? buildTransferId(payout._id);
+    const beneficiaryId = ids?.beneficiaryId ?? buildBeneficiaryId({ fieldAgentId: payout.fieldAgentRef, accountNumber: destination.accountNumber, ifsc: destination.ifsc });
 
     // ── 1. Beneficiary: reuse if it already exists, otherwise create ──
     const existing = await getBeneficiary(beneficiaryId);
@@ -155,8 +157,8 @@ const CashfreePayoutProvider = Object.freeze({
   },
 
   /** Poll one transfer by our transfer_id — used by reconciliation. */
-  fetchStatus: async (payoutId) => {
-    const res = await getTransfer(buildTransferId(payoutId));
+  fetchStatus: async (payoutId, { transferIdPrefix = "FAP" } = {}) => {
+    const res = await getTransfer(buildTransferId(payoutId, transferIdPrefix));
     if (res.networkError || (res.httpStatus && res.httpStatus >= 500)) return { known: false };
     if (res.httpStatus === 404) return { known: true, notFound: true };
     if (!res.ok) return { known: false, httpStatus: res.httpStatus, message: res.json?.message };

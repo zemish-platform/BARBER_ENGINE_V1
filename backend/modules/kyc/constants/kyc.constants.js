@@ -79,6 +79,10 @@ export const DOCUMENT_TYPE = {
   GST_CERTIFICATE:   "GST_CERTIFICATE",
   TRADE_LICENSE:     "TRADE_LICENSE",
   SELFIE:            "SELFIE",
+  // KYC Phase 1 — short selfie video, the evidence an admin reviews for
+  // MANUAL liveness (a still selfie is not liveness evidence). Optional;
+  // only needed when the automated Cashfree liveness check is not used.
+  LIVENESS_VIDEO:    "LIVENESS_VIDEO",
   OTHER:             "OTHER",
 };
 
@@ -135,6 +139,9 @@ export const VERIFICATION_ACTION = {
   LIVENESS_VERIFIED:   "LIVENESS_VERIFIED",
   GST_VERIFIED:        "GST_VERIFIED",
   AUTO_VERIFIED:       "AUTO_VERIFIED",
+  // ← NEW (KYC Phase 1 — P0 payout security)
+  DOCUMENT_VIEWED:     "DOCUMENT_VIEWED",     // admin opened a private KYC document
+  MANUAL_VERIFIED:     "MANUAL_VERIFIED",     // admin verified a component with evidence
 };
 
 // ─── Penny Drop Config ────────────────────────────────────
@@ -183,6 +190,7 @@ export const OWNER_DOCUMENT_KEY_MAP = {
   cancelledCheque: DOCUMENT_TYPE.CANCELLED_CHEQUE,
   gstCertificate:  DOCUMENT_TYPE.GST_CERTIFICATE,
   selfie:          DOCUMENT_TYPE.SELFIE,
+  livenessVideo:   DOCUMENT_TYPE.LIVENESS_VIDEO, // KYC Phase 1 — optional, manual liveness evidence
 };
 
 // ─── Documents required before KYC can be submitted ───────
@@ -191,7 +199,7 @@ export const OWNER_DOCUMENT_KEY_MAP = {
 // ever renamed/added/removed above, this list updates automatically
 // instead of silently drifting out of sync. GST certificate is the
 // only key marked optional — not every salon owner has GST registration.
-export const OPTIONAL_DOCUMENT_KEYS = ["gstCertificate"];
+export const OPTIONAL_DOCUMENT_KEYS = ["gstCertificate", "livenessVideo"];
 
 export const REQUIRED_DOCUMENT_KEYS = Object.keys(OWNER_DOCUMENT_KEY_MAP)
   .filter((key) => !OPTIONAL_DOCUMENT_KEYS.includes(key));
@@ -215,6 +223,11 @@ export const FIELD_AGENT_DOCUMENT_KEY_MAP = {
   aadhaarFront: DOCUMENT_TYPE.AADHAAR_FRONT,
   aadhaarBack:  DOCUMENT_TYPE.AADHAAR_BACK,
   selfie:       DOCUMENT_TYPE.SELFIE,
+  livenessVideo: DOCUMENT_TYPE.LIVENESS_VIDEO, // KYC Phase 1 — optional, manual liveness evidence
+  // KYC Phase 6 — optional; the bank evidence an admin needs for a
+  // manual bank / holder-name review (MANUAL_EVIDENCE_REQUIREMENTS.bank)
+  // when the instant check is inconclusive or does not match.
+  cancelledCheque: DOCUMENT_TYPE.CANCELLED_CHEQUE,
 };
 
 // Same "derive, don't hardcode" pattern already used by
@@ -222,7 +235,95 @@ export const FIELD_AGENT_DOCUMENT_KEY_MAP = {
 // to optional (verification for these now happens via Cashfree, not a
 // photo), selfie stays the one required document (Face Match +
 // Liveness still need it).
-export const FIELD_AGENT_OPTIONAL_DOCUMENT_KEYS = ["panCard", "aadhaarFront", "aadhaarBack"];
+export const FIELD_AGENT_OPTIONAL_DOCUMENT_KEYS = ["panCard", "aadhaarFront", "aadhaarBack", "livenessVideo", "cancelledCheque"];
 
 export const FIELD_AGENT_REQUIRED_DOCUMENT_KEYS = Object.keys(FIELD_AGENT_DOCUMENT_KEY_MAP)
   .filter((key) => !FIELD_AGENT_OPTIONAL_DOCUMENT_KEYS.includes(key));
+// ─── PAYOUT ELIGIBILITY (central, every payout-receiving role) ────────
+//
+// The ONE list of verification components a person must have before
+// ZEMISH sends them money — Salon Owner, Acquisition Agent, Territory
+// Partner and any future payout role alike. Read only by
+// modules/payout/services/payoutKycResolver.service.js
+// (evaluatePayoutEligibility) and kyc.service.js's approveKYC(); no
+// controller keeps its own copy. Same five fields the Field Agent
+// auto-approval already treats as mandatory (fieldAgentKyc.service.js
+// MANDATORY_AUTO_VERIFY_FIELDS), so the Cashfree Secure ID flow that
+// already exists produces exactly what this list asks for.
+// Customer discovery / booking never read this list.
+export const PAYOUT_REQUIRED_VERIFICATIONS = Object.freeze(["pan", "aadhaar", "bank", "face", "liveness"]);
+
+// Machine-readable reasons returned (never thrown as free text alone)
+// when a payout is refused. Stable strings — apps and the Admin Panel
+// may branch on them.
+export const PAYOUT_INELIGIBILITY_REASON = Object.freeze({
+  KYC_NOT_FOUND:                 "KYC_NOT_FOUND",
+  KYC_STATUS_NOT_VERIFIED:       "KYC_STATUS_NOT_VERIFIED",
+  KYC_EXPIRY_MISSING:            "KYC_EXPIRY_MISSING",
+  KYC_EXPIRED:                   "KYC_EXPIRED",
+  COMPONENT_NOT_VERIFIED:        "COMPONENT_NOT_VERIFIED",
+  COMPONENT_REVERIFY_DUE:        "COMPONENT_REVERIFY_DUE",
+  COMPONENT_PREDATES_REJECTION:  "COMPONENT_PREDATES_REJECTION",
+  MANUAL_VERIFICATION_UNATTRIBUTED: "MANUAL_VERIFICATION_UNATTRIBUTED",
+  MANUAL_VERIFICATION_NO_EVIDENCE:  "MANUAL_VERIFICATION_NO_EVIDENCE",
+  BANK_NOT_VERIFIED:             "BANK_NOT_VERIFIED",
+  BANK_DETAILS_INCOMPLETE:       "BANK_DETAILS_INCOMPLETE",
+  // Bank holder-name fix — the payout beneficiary name must come from a
+  // verified holder record bound to the current account.
+  BANK_HOLDER_NOT_VERIFIED:      "BANK_HOLDER_NOT_VERIFIED",
+  BANK_HOLDER_ACCOUNT_MISMATCH:  "BANK_HOLDER_ACCOUNT_MISMATCH",
+  BANK_HOLDER_UNATTRIBUTED:      "BANK_HOLDER_UNATTRIBUTED",
+});
+
+// ─── MANUAL VERIFICATION EVIDENCE (KYC Phase 1) ───────────────────────
+// Which uploaded documents an admin must cite (KYCDocument ids of THIS
+// KYC record, current version) before verifying a component by hand.
+// `anyOf` = at least one of these keys; `allOf` = every one of them.
+export const MANUAL_EVIDENCE_REQUIREMENTS = Object.freeze({
+  pan:      { allOf: ["panCard"] },
+  aadhaar:  { allOf: ["aadhaarFront", "aadhaarBack"] },
+  bank:     { allOf: ["cancelledCheque"] },
+  face:     { allOf: ["selfie"], anyOf: ["panCard", "aadhaarFront"] },
+  liveness: { allOf: ["livenessVideo"] },
+});
+export const MANUAL_VERIFICATION_REASON_MIN = 10;
+
+
+// ─── BANK ACCOUNT HOLDER NAME (bank holder-name security fix) ─────────
+// Cashfree Secure ID "Bank Account Verification Sync V2" documents these
+// five `name_match_result` values (BAV v2 response description). Cashfree
+// documents NO acceptance threshold, so only DIRECT_MATCH ("matches
+// exactly") counts as a match and only NO_MATCH as a mismatch; every
+// partial result, a missing name or a malformed score is INCONCLUSIVE and
+// needs an authorised manual review. `name_match_score` is recorded and
+// validated (a number 0–100) but never compared against a threshold.
+export const BANK_NAME_MATCH_RESULT = Object.freeze({
+  DIRECT_MATCH:           "DIRECT_MATCH",
+  GOOD_PARTIAL_MATCH:     "GOOD_PARTIAL_MATCH",
+  MODERATE_PARTIAL_MATCH: "MODERATE_PARTIAL_MATCH",
+  POOR_PARTIAL_MATCH:     "POOR_PARTIAL_MATCH",
+  NO_MATCH:               "NO_MATCH",
+});
+
+// Outcome of the latest provider name check on the current account.
+export const BANK_HOLDER_CHECK = Object.freeze({
+  NOT_CHECKED:  "NOT_CHECKED",
+  MATCH:        "MATCH",
+  MISMATCH:     "MISMATCH",
+  INCONCLUSIVE: "INCONCLUSIVE",
+});
+
+// How the verified beneficiary (bank holder) name was established.
+export const BANK_HOLDER_SOURCE = Object.freeze({
+  PROVIDER_NAME_MATCH: "PROVIDER_NAME_MATCH", // Cashfree DIRECT_MATCH, name_at_bank
+  MANUAL_REVIEW:       "MANUAL_REVIEW",       // admin + evidence; same name as submitted
+  MANUAL_EXCEPTION:    "MANUAL_EXCEPTION",    // admin + evidence + explicit exception type
+});
+
+// The only accepted reasons for a holder name that differs from the
+// applicant's submitted name. Each needs evidence, a reason and an admin.
+export const BANK_HOLDER_EXCEPTION = Object.freeze({
+  NAME_VARIATION: "NAME_VARIATION", // initials, spelling, order, surname change
+  JOINT_ACCOUNT:  "JOINT_ACCOUNT",  // applicant is one of the joint holders
+  PROPRIETORSHIP: "PROPRIETORSHIP", // account in the applicant's sole-proprietor business name
+});

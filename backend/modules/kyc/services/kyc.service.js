@@ -41,8 +41,15 @@ import {
     VERIFICATION_STATUS,
 } from "../constants/kyc.constants.js";
 import KYC from "../models/KYC.js";
+import { evaluateRequiredVerifications } from "../../payout/services/payoutKycResolver.service.js";
+import { AppError } from "../../../utils/response.js";
 import KYCDocument from "../models/KYCDocument.js";
 import VerificationLog from "../models/VerificationLog.js";
+import {
+    addReuploadRequest,
+    assertApprovalNotBlockedByReupload,
+    invalidateVerificationsCitingDocument,
+} from "./kycReupload.service.js";
 
 // ─── Log Helper ───────────────────────────────────────────
 const log = async (session, { kycId, ownerId, action, triggeredBy, triggeredByRole, field, requestId, remarks, metadata }) => {
@@ -97,6 +104,26 @@ export const getOrCreateKYC = async (ownerId, applicantType = APPLICANT_TYPE.OWN
  * ✅ Fix 2 — Approve with transaction
  */
 export const approveKYC = async ({ kyc, adminId, adminLevel, notes, requestId }) => {
+  // KYC Phase 1 (P0 payout security) — overall VERIFIED is only ever
+  // granted once every component in PAYOUT_REQUIRED_VERIFICATIONS is
+  // genuinely verified (same shared rule the payout engine uses; any
+  // verification older than the latest rejection must be redone).
+  // Applies to the admin Approve button and to the Field Agent
+  // SYSTEM auto-approval alike. Nothing is written when it fails.
+  // KYC Phase 5 — never approve while a requested re-upload is still
+  // outstanding (or uploaded but not yet resubmitted for review).
+  assertApprovalNotBlockedByReupload(kyc)
+
+  const missing = evaluateRequiredVerifications(kyc)
+  if (missing.length > 0) {
+    throw new AppError(
+      "KYC cannot be approved until PAN, Aadhaar, Bank, Face and Liveness are all verified",
+      409,
+      "KYC_COMPONENTS_INCOMPLETE",
+      { reasons: missing }
+    )
+  }
+
   const session = await mongoose.startSession()
   try {
     session.startTransaction()
@@ -238,6 +265,16 @@ export const requestReupload = async ({ kyc, documentType, reason, adminId, admi
       )
     }
 
+    // KYC Phase 5 — remember exactly what was requested (the applicant
+    // can only resubmit once every open request is answered), and stop
+    // trusting any verification that used the rejected document as its
+    // evidence: it must be redone against the replacement.
+    addReuploadRequest(kyc, {
+      documentKey: documentType, reason, adminId, adminLevel,
+      previousDocumentId: currentDocId ?? null,
+    })
+    const resetComponents = invalidateVerificationsCitingDocument(kyc, currentDocId, reason)
+
     kyc.status = KYC_STATUS.REVERIFY_REQUIRED
     await kyc.save({ session })
 
@@ -246,7 +283,19 @@ export const requestReupload = async ({ kyc, documentType, reason, adminId, admi
       action: VERIFICATION_ACTION.DOCUMENT_REJECTED,
       triggeredBy: adminId, triggeredByRole: adminLevel,
       field: documentType, requestId, remarks: reason,
+      metadata: { reuploadRequested: true, documentId: currentDocId ?? null },
     })
+
+    for (const r of resetComponents) {
+      await log(session, {
+        kycId: kyc._id, ownerId: kyc.ownerId,
+        action: VERIFICATION_ACTION.REVERIFY_TRIGGERED,
+        triggeredBy: adminId, triggeredByRole: adminLevel,
+        field: r.field, requestId,
+        remarks: `Verification reset — its evidence (${documentType}) was sent back for re-upload`,
+        metadata: { reuploadOf: documentType, documentId: currentDocId, previous: r },
+      })
+    }
 
     await session.commitTransaction()
     return kyc

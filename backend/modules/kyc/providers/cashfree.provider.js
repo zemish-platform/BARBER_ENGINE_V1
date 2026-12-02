@@ -242,6 +242,10 @@ export const verifyBankCashfree = async ({ accountNumber, ifsc, accountHolder })
         accountHolder,
         nameAtBank:   json.name_at_bank ?? null,
         nameMatchScore: json.name_match_score ?? null,
+        // Bank holder-name fix — documented values DIRECT_MATCH /
+        // GOOD_PARTIAL_MATCH / MODERATE_PARTIAL_MATCH / POOR_PARTIAL_MATCH /
+        // NO_MATCH. account_status VALID alone does NOT prove the name.
+        nameMatchResult: json.name_match_result ?? null,
         verifiedAt:   new Date(),
       },
     };

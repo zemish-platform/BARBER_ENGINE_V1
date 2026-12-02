@@ -30,11 +30,11 @@
  */
 
 import mongoose from "mongoose";
-import { Errors } from "../../../utils/response.js";
+import { AppError, Errors } from "../../../utils/response.js";
 import CommercialPolicyVersion from "../models/CommercialPolicyVersion.js";
 import FieldAgentAuditEvent from "../models/FieldAgentAuditEvent.js";
 import { AUDIT_ACTOR_TYPE, AUDIT_ACTION, AUDIT_ENTITY_TYPE } from "../constants/fieldAgent.constants.js";
-import { COMMERCIAL_POLICY_STATUS, MAX_LIST_LIMIT, DEFAULT_LIST_LIMIT } from "../constants/commercialPolicy.constants.js";
+import { COMMERCIAL_POLICY_STATUS, MAX_LIST_LIMIT, DEFAULT_LIST_LIMIT, MINIMUM_PAYOUT_MIN_PAISE } from "../constants/commercialPolicy.constants.js";
 
 const clampLimit = (limit) => Math.max(1, Math.min(Number(limit) || DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT));
 
@@ -248,4 +248,42 @@ export const retirePolicyVersion = async ({ versionId, adminId, reason }) => {
   });
 
   return version;
+};
+
+// ─── CENTRAL MINIMUM PAYOUT (KYC Phase 1 — Phase 3) ──────────────────
+// The ONE minimum-withdrawal setting for EVERY payout role (Salon Owner,
+// Acquisition Agent, Territory Partner, any future role): the current
+// PUBLISHED CommercialPolicyVersion.minimumPayoutInPaise — the value the
+// Admin Panel "Revenue Settings" page (/app/revenue-settings, Global
+// Revenue → Minimum Payout; backend /api/admin/revenue/settings) edits.
+// NOT the legacy finance RevenueSettings or TerritoryRevenueSettings
+// minimumPayoutInPaise fields — no payout path reads those.
+// Fail safe: no published version, or a missing/invalid value, means NO
+// payout can be requested (503) rather than falling back to a guess.
+export const PAYOUT_POLICY_UNAVAILABLE = "PAYOUT_POLICY_UNAVAILABLE";
+export const PAYOUT_BELOW_MINIMUM = "PAYOUT_BELOW_MINIMUM";
+
+export const getActivePayoutMinimum = async ({ session = null } = {}) => {
+  const version = await CommercialPolicyVersion.findOne({ status: COMMERCIAL_POLICY_STATUS.PUBLISHED })
+    .select("minimumPayoutInPaise versionNumber")
+    .session(session)
+    .lean();
+  const min = version?.minimumPayoutInPaise;
+  if (!Number.isInteger(min) || min < MINIMUM_PAYOUT_MIN_PAISE) {
+    throw new AppError(
+      "Withdrawals are temporarily unavailable — the payout policy is not configured",
+      503,
+      PAYOUT_POLICY_UNAVAILABLE
+    );
+  }
+  return { minimumPayoutInPaise: min, policyVersion: version.versionNumber };
+};
+
+/** Throws 400 PAYOUT_BELOW_MINIMUM (or 503 if no policy); returns the minimum used. */
+export const assertMeetsPayoutMinimum = async (amountInPaise, { session = null } = {}) => {
+  const { minimumPayoutInPaise } = await getActivePayoutMinimum({ session });
+  if (!Number.isInteger(amountInPaise) || amountInPaise < minimumPayoutInPaise) {
+    throw new AppError(`Minimum withdrawal is ₹${minimumPayoutInPaise / 100}`, 400, PAYOUT_BELOW_MINIMUM, { minimumPayoutInPaise });
+  }
+  return minimumPayoutInPaise;
 };
