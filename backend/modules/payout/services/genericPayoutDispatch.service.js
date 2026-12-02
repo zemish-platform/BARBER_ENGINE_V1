@@ -197,7 +197,7 @@ export const dispatchToGateway = async (payoutId) => {
     // Funds are already PROCESSING; the destination can no longer be
     // proven identical to the snapshot. Nothing was sent, so fail safe
     // and return the money.
-    const r = await applyTransferOutcome({ payoutId, outcome: SETTLEMENT_STATUS.FAILED, failureReason: "Bank details could not be verified for automatic payout", providerStatus: "NOT_SENT" });
+    const r = await applyTransferOutcome({ payoutId, outcome: SETTLEMENT_STATUS.FAILED, failureReason: "Payout eligibility or bank details could not be verified for automatic payout", providerStatus: "NOT_SENT" });
     return { dispatched: false, reason: "DESTINATION_UNAVAILABLE", ...r };
   }
 
@@ -237,6 +237,11 @@ export const dispatchToGateway = async (payoutId) => {
  * dispatches to Razorpay Route — no human action anywhere in between.
  */
 export const dispatchGenericPayout = async (payoutId) => {
+  // KYC Phase 1 (P0 payout security) — never call the provider half-
+  // configured (e.g. no RAZORPAY_ROUTE_ACCOUNT_NUMBER). The request stays
+  // REQUESTED with its funds held (nothing moves, nothing is sent); the
+  // same guard reconcileRazorpayRoutePayouts below already applies.
+  if (!isRazorpayRoutePayoutConfigured()) return { dispatched: false, reason: "PROVIDER_NOT_CONFIGURED" };
   const moved = await withTxn(async (session) => {
     const payout = await GenericPayoutRequest.findById(payoutId).session(session);
     if (!payout || payout.status !== GENERIC_PAYOUT_STATUS.REQUESTED) return null;

@@ -29,6 +29,25 @@ import FieldAgentEarningLedger from "../modules/fieldAgent/models/FieldAgentEarn
 import FieldAgentAuditEvent from "../modules/fieldAgent/models/FieldAgentAuditEvent.js";
 import FieldAgentPayoutRequest, { FIELD_AGENT_PAYOUT_STATUS } from "../modules/fieldAgent/models/FieldAgentPayoutRequest.js";
 import KYC from "../modules/kyc/models/KYC.js";
+import { encrypt } from "../modules/kyc/services/encryption.service.js";
+
+// KYC Phase 1 — a payout now needs the central eligibility bar (overall
+// VERIFIED + unexpired, PAN/Aadhaar/Bank/Face/Liveness genuinely verified,
+// penny-drop SUCCESS, full bank details). Payout-ready fixtures get exactly
+// that; the bank values each fixture sets are kept as-is.
+const PAYOUT_READY_COMPONENTS = ["pan", "aadhaar", "bank", "face", "liveness"];
+const payoutReady = (doc) => ({
+  ...doc,
+  status: "VERIFIED",
+  expiresAt: new Date(Date.now() + 300 * 24 * 60 * 60 * 1000),
+  // Bank holder-name fix — verified holder bound to the fixture account.
+  // KYC bank-change policy — a real, decryptable account whose last 4 digits match the
+  // fixture's masked account: payout release now re-checks the request snapshot with the
+  // dispatch beneficiary rule, which (like real data) needs the account to decrypt.
+  bank: { encryptedAccount: encrypt(`99887766${String(doc.bank?.maskedAccount || "").slice(-4)}`), verifiedHolder: { name: doc.bank?.accountHolder, source: "PROVIDER_NAME_MATCH", maskedAccount: doc.bank?.maskedAccount, ifsc: doc.bank?.ifsc }, ...doc.bank },
+  verification: Object.fromEntries(PAYOUT_READY_COMPONENTS.map((f) => [f, { status: "VERIFIED", verified: true, verifiedAt: new Date(Date.now() - 60000), verificationSource: "CASHFREE" }])),
+});
+
 
 let pass = 0, fail = 0;
 const results = [];
@@ -43,6 +62,20 @@ const phone = (p) => `${p}${Math.floor(100000000 + Math.random() * 899999999)}`;
 
 const run = async () => {
   await connectDB();
+  // KYC Phase 1 (Phase 3) — every payout request now reads the PUBLISHED
+  // commercial policy's minimumPayoutInPaise (fails safe without one). If
+  // the target DB has no published policy, publish a fixture one through the
+  // existing Revenue Settings service with the ₹100 minimum these legacy
+  // amounts were written for, and remove it again at the end.
+  const { default: __CPV } = await import("../modules/fieldAgent/models/CommercialPolicyVersion.js");
+  const { updateRevenueSettings: __publishPolicy } = await import("../modules/fieldAgent/services/revenueConfig.service.js");
+  let __fixturePolicyIds = [];
+  if ((await __CPV.countDocuments({ status: "PUBLISHED" })) === 0) {
+    const __before = new Set((await __CPV.find().select("_id").lean()).map((v) => String(v._id)));
+    await __publishPolicy({ adminId: new (await import("mongoose")).default.Types.ObjectId(), acquisitionRewardInPaise: 50000, recoveryPercentage: 10, minimumPayoutInPaise: 10000, autoPayoutEnabled: false });
+    __fixturePolicyIds = (await __CPV.find().select("_id").lean()).map((v) => String(v._id)).filter((id) => !__before.has(id));
+  }
+  globalThis.__cleanupFixturePolicy = async () => { if (__fixturePolicyIds.length) await __CPV.deleteMany({ _id: { $in: __fixturePolicyIds } }); };
   const server = app.listen(0);
   const { port } = server.address();
   const url = (p) => `http://127.0.0.1:${port}${p}`;
@@ -100,7 +133,7 @@ const run = async () => {
     };
 
     const mkVerifiedKyc = async (userId) => {
-      const kyc = await KYC.create({
+      const kyc = await KYC.create(payoutReady({
         ownerId: userId,
         applicantType: "FIELD_AGENT",
         bank: {
@@ -110,7 +143,7 @@ const run = async () => {
           bankName: "HDFC Bank",
           pennyDropStatus: "SUCCESS",
         },
-      });
+      }));
       fixtureKycIds.push(kyc._id);
       return kyc;
     };
@@ -763,6 +796,7 @@ const run = async () => {
     }
 
     server.close();
+    await globalThis.__cleanupFixturePolicy?.().catch(() => {});
     await mongoose.disconnect();
   }
 

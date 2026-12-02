@@ -7,8 +7,12 @@
 
 import mongoose from "mongoose";
 import {
+    BANK_HOLDER_CHECK,
+    BANK_HOLDER_SOURCE,
     KYC_STATUS,
-    VERIFICATION_ACTION
+    VERIFICATION_ACTION,
+    VERIFICATION_SOURCE,
+    VERIFICATION_STATUS,
 } from "../constants/kyc.constants.js";
 import VerificationLog from "../models/VerificationLog.js";
 import { verifyAadhaarManual, verifyBankManual, verifyPANManual } from "../providers/manual.provider.js";
@@ -23,12 +27,27 @@ import {
     verifyPANCashfree,
 } from "../providers/cashfree.provider.js";
 import { encrypt } from "./encryption.service.js";
+import { classifyProviderNameMatch, decideManualHolderReview } from "./bankHolderName.service.js";
+import { bankChangeMeta, compareBankSubmission, invalidateBankVerification, retireChequeAfterAccountChange } from "./bankAccountChange.service.js";
+import { AppError } from "../../../utils/response.js";
 import { maskAadhaar, maskAccount, maskGST, maskPAN } from "./masking.service.js";
 
 // Cashfree is configured only when both credentials are present — same
 // "presence of env var decides provider" convention already used for
 // Surepass (`!!process.env.SUREPASS_TOKEN`).
 const cashfreeConfigured = () => !!(process.env.CASHFREE_CLIENT_ID && process.env.CASHFREE_CLIENT_SECRET);
+export const isAutomatedVerificationConfigured = cashfreeConfigured;
+
+// KYC Phase 1 — returned (never thrown) to a self-serve caller when no
+// automated provider exists; nothing is written to the KYC record.
+const automatedUnavailable = (what) => ({
+  success: false,
+  source: null,
+  status: VERIFICATION_STATUS.FAILED,
+  remarks: `Instant ${what} verification is not available right now. Please upload your documents for manual review.`,
+  providerRef: null,
+  data: null,
+});
 
 // ─── Log Helper ───────────────────────────────────────────
 const log = async (session, payload) => {
@@ -51,9 +70,27 @@ const calcLevel = (verification = {}) => {
 };
 
 // ─── KYC Status from level ───────────────────────────────
+
+// KYC Phase 1 — stamps an ADMIN verification with its evidence trail.
+// `evidence` = { documentIds, reason } already validated by
+// manualVerification.service.js. No-op for non-admin / no evidence.
+const stampEvidence = (target, { actorIsAdmin, actorRole, evidence }) => {
+  if (!actorIsAdmin) return;
+  target.verifiedByRole = actorRole ?? null;
+  if (evidence) {
+    target.evidenceDocumentIds = evidence.documentIds;
+    target.remarks = evidence.reason;
+  }
+};
+const evidenceMeta = (evidence) =>
+  evidence ? { evidenceDocumentIds: evidence.documentIds.map(String), reason: evidence.reason } : null;
+
 const calcKYCStatus = (level, currentStatus) => {
   if (currentStatus === KYC_STATUS.VERIFIED)  return KYC_STATUS.VERIFIED;
   if (currentStatus === KYC_STATUS.REJECTED)  return KYC_STATUS.REJECTED;
+  // KYC Phase 5 — a re-upload request is only cleared by the applicant
+  // resubmitting; a verification step in between must not move it out.
+  if (currentStatus === KYC_STATUS.REVERIFY_REQUIRED) return KYC_STATUS.REVERIFY_REQUIRED;
   if (level === 0) return KYC_STATUS.DRAFT;
   if (level <= 2)  return KYC_STATUS.PARTIALLY_VERIFIED;
   if (level <= 6)  return KYC_STATUS.PARTIALLY_VERIFIED;
@@ -82,6 +119,7 @@ export const verifyPAN = async ({
   actorId = adminId,
   actorRole = adminLevel,
   actorIsAdmin = true,
+  evidence = null,
 }) => {
   const session = await mongoose.startSession();
   try {
@@ -100,6 +138,14 @@ export const verifyPAN = async ({
       result = await verifyPANCashfree({ panNumber, nameOnPAN });
     } else {
       const useAPI = !!process.env.SUREPASS_TOKEN;
+      // KYC Phase 1 — the MANUAL "provider" is a format check that only an
+      // admin, with evidence, may turn into a verification. A self-serve
+      // (non-admin) caller with no automated provider configured gets a
+      // clean "unavailable" and NOTHING is written.
+      if (!useAPI && !actorIsAdmin) {
+        await session.abortTransaction();
+        return { success: false, unavailable: true, result: automatedUnavailable("PAN"), kyc };
+      }
       result = useAPI
         ? await verifyPANSurepass({ panNumber })
         : await verifyPANManual({ panNumber, name: nameOnPAN });
@@ -119,6 +165,7 @@ export const verifyPAN = async ({
     kyc.verification.pan.verifiedBy        = actorIsAdmin ? actorId : null;
     kyc.verification.pan.verificationSource = result.source;
     kyc.verification.pan.remarks           = result.remarks;
+    stampEvidence(kyc.verification.pan, { actorIsAdmin, actorRole, evidence });
 
     // Update level + status
     kyc.verificationLevel = calcLevel(kyc.verification);
@@ -140,8 +187,9 @@ export const verifyPAN = async ({
       errorMsg:        result.success ? null : result.remarks,
       providerRef:     result.providerRef ?? null,
       requestId,
-      remarks:         result.remarks,
+      remarks:         evidence?.reason ?? result.remarks,
       riskScoreAfter:  kyc.risk?.score ?? 0,
+      metadata:        evidenceMeta(evidence),
     });
 
     await session.commitTransaction();
@@ -157,27 +205,26 @@ export const verifyPAN = async ({
 /**
  * ─── VERIFY AADHAAR ──────────────────────────────────────
  */
-export const verifyAadhaar = async ({ kyc, last4, adminId, adminLevel, requestId }) => {
+export const verifyAadhaar = async ({ kyc, aadhaarNumber, adminId, adminLevel, evidence, requestId }) => {
+  // KYC Phase 1 — ADMIN manual Aadhaar verification. The caller
+  // (adminKyc.controller.js) has already proven the FULL 12-digit number
+  // passes the Verhoeff checksum and equals the applicant's own submitted
+  // (encrypted) Aadhaar, and validated the evidence documents + reason.
+  // The applicant's stored identity.aadhaar is no longer overwritten.
   const session = await mongoose.startSession();
   try {
     session.startTransaction();
 
-    const result     = await verifyAadhaarManual({ last4 });
-    // We only collect last 4 digits — full Aadhaar never stored (privacy by design)
-    // Phase 6C (DigiLocker) will provide encrypted full Aadhaar via consent flow
-    const maskedAadh = maskAadhaar('XXXXXXXX' + last4);
-    // Phase 6B — only last4 collected, full Aadhaar not available
-    // encryptedNumber stays null — will be populated in Phase 6C (DigiLocker/UIDAI consent)
-    // Encrypting masked value would be semantically incorrect
+    const result     = await verifyAadhaarManual({ last4: String(aadhaarNumber).slice(-4) });
+    const maskedAadh = maskAadhaar(String(aadhaarNumber));
 
-    kyc.identity.aadhaar.maskedNumber    = maskedAadh;
-    kyc.identity.aadhaar.encryptedNumber = null; // Phase 6C will set this
-    kyc.verification.aadhaar.status          = result.status;
-    kyc.verification.aadhaar.verified        = result.success;
-    kyc.verification.aadhaar.verifiedAt      = result.success ? new Date() : null;
-    kyc.verification.aadhaar.verifiedBy      = adminId;
+    kyc.verification.aadhaar.status             = result.status;
+    kyc.verification.aadhaar.verified           = result.success;
+    kyc.verification.aadhaar.verifiedAt         = result.success ? new Date() : null;
+    kyc.verification.aadhaar.verifiedBy         = adminId;
     kyc.verification.aadhaar.verificationSource = result.source;
-    kyc.verification.aadhaar.remarks         = result.remarks;
+    kyc.verification.aadhaar.remarks            = result.remarks;
+    stampEvidence(kyc.verification.aadhaar, { actorIsAdmin: true, actorRole: adminLevel, evidence });
 
     kyc.verificationLevel = calcLevel(kyc.verification);
     kyc.status            = calcKYCStatus(kyc.verificationLevel, kyc.status);
@@ -190,11 +237,56 @@ export const verifyAadhaar = async ({ kyc, last4, adminId, adminLevel, requestId
       source: result.source,
       triggeredBy: adminId, triggeredByRole: adminLevel,
       field: "aadhaar", newValue: maskedAadh,
-      success: result.success, requestId, remarks: result.remarks,
+      success: result.success, requestId, remarks: evidence?.reason ?? result.remarks,
+      metadata: evidenceMeta(evidence),
     });
 
     await session.commitTransaction();
     return { success: result.success, result, kyc };
+  } catch (err) {
+    await session.abortTransaction();
+    throw err;
+  } finally {
+    session.endSession();
+  }
+};
+
+/**
+ * ─── MANUAL FACE / LIVENESS — KYC Phase 1 (admin only) ─────────────
+ * For an applicant who could not use the automated Cashfree Face Match /
+ * Liveness. The admin reviews the cited evidence (face: selfie + a photo
+ * ID; liveness: the uploaded liveness VIDEO — never a still image) and
+ * records the decision. Evidence + reason are validated by the caller.
+ */
+export const verifyComponentManually = async ({ kyc, component, adminId, adminLevel, evidence, requestId }) => {
+  if (!["face", "liveness"].includes(component)) throw new Error(`Unsupported manual component: ${component}`);
+  if (!evidence?.documentIds?.length || !evidence?.reason) throw new Error("Manual verification requires evidence and a reason");
+  const session = await mongoose.startSession();
+  try {
+    session.startTransaction();
+    const v = kyc.verification[component];
+    v.status             = VERIFICATION_STATUS.VERIFIED;
+    v.verified           = true;
+    v.verifiedAt         = new Date();
+    v.verifiedBy         = adminId;
+    v.verificationSource = VERIFICATION_SOURCE.MANUAL;
+    stampEvidence(v, { actorIsAdmin: true, actorRole: adminLevel, evidence });
+
+    kyc.verificationLevel = calcLevel(kyc.verification);
+    kyc.status            = calcKYCStatus(kyc.verificationLevel, kyc.status);
+    await kyc.save({ session });
+
+    await log(session, {
+      kycId: kyc._id, ownerId: kyc.ownerId,
+      action: component === "face" ? VERIFICATION_ACTION.FACE_VERIFIED : VERIFICATION_ACTION.LIVENESS_VERIFIED,
+      source: VERIFICATION_SOURCE.MANUAL,
+      triggeredBy: adminId, triggeredByRole: adminLevel,
+      field: component, newValue: null,
+      success: true, requestId, remarks: evidence.reason,
+      metadata: { ...evidenceMeta(evidence), manual: true },
+    });
+    await session.commitTransaction();
+    return { success: true, kyc };
   } catch (err) {
     await session.abortTransaction();
     throw err;
@@ -220,29 +312,182 @@ export const verifyBank = async ({
   actorId = adminId,
   actorRole = adminLevel,
   actorIsAdmin = true,
+  evidence = null,
+  // Bank holder-name fix — admin only: { nameOnEvidence, exceptionType }.
+  holderReview = null,
 }) => {
+  // Bank holder-name fix — whose name is checked. A self-serve applicant
+  // submits their own name in this call; an admin NEVER supplies or
+  // overwrites it: the admin path checks the name the applicant already
+  // submitted (kyc.bank.accountHolder), and the account number / IFSC
+  // were already asserted to be the applicant's own by the caller.
+  const submittedName = actorIsAdmin ? (kyc.bank?.accountHolder ?? null) : accountHolder;
+  if (actorIsAdmin && !String(submittedName ?? "").trim()) {
+    throw new AppError("The applicant has not submitted the account holder name yet", 409, "BANK_HOLDER_NOT_SUBMITTED");
+  }
+  // An admin decision on the holder name is only ever made with evidence.
+  if (actorIsAdmin && holderReview && !(evidence?.documentIds?.length && evidence?.reason)) {
+    throw new AppError("A holder-name review needs bank evidence and a reason", 400, "BANK_HOLDER_EVIDENCE_REQUIRED");
+  }
+
+  // KYC Phase 1 — see verifyPAN: no self-serve MANUAL bank "verification".
+  // (Checked before anything is written: nothing changes when unavailable.)
+  if (!cashfreeConfigured() && !actorIsAdmin) {
+    return { success: false, unavailable: true, result: automatedUnavailable("Bank"), kyc };
+  }
+
+  // KYC bank-change policy — a genuine change of account / IFSC / name by
+  // the applicant takes effect IMMEDIATELY, before Cashfree is called: the
+  // new details are stored and the old bank's verification, verified
+  // holder (payout beneficiary), penny drop and name check are cleared in
+  // their own transaction, with an audit entry. From this moment no
+  // payout can use the old bank (pending requests are refused by the
+  // snapshot check at release), and if Cashfree then fails, times out or
+  // is inconclusive the account simply stays unverified. Re-sending the
+  // same details is not a change and writes nothing here.
+  if (!actorIsAdmin) {
+    const change = compareBankSubmission(kyc.bank, { accountNumber, ifsc, accountHolder });
+    if (change.identityChanged) {
+      const hadPreviousAccount = !!kyc.bank?.encryptedAccount;
+      const pre = await mongoose.startSession();
+      try {
+        await pre.withTransaction(async () => {
+          invalidateBankVerification(kyc);
+          kyc.bank.accountHolder    = accountHolder;
+          kyc.bank.encryptedAccount = encrypt(accountNumber);
+          kyc.bank.maskedAccount    = maskAccount(accountNumber);
+          kyc.bank.ifsc             = ifsc;
+          kyc.bank.bankName         = bankName;
+          kyc.verificationLevel     = calcLevel(kyc.verification);
+          kyc.status                = calcKYCStatus(kyc.verificationLevel, kyc.status);
+          await kyc.save({ session: pre });
+          await retireChequeAfterAccountChange({ kyc, change, hadPreviousAccount, session: pre, triggeredBy: actorId, triggeredByRole: actorRole, requestId });
+          await log(pre, {
+            kycId: kyc._id, ownerId: kyc.ownerId,
+            action: VERIFICATION_ACTION.BANK_SUBMITTED,
+            triggeredBy: actorId, triggeredByRole: actorRole,
+            field: "bank", newValue: maskAccount(accountNumber), requestId,
+            remarks: hadPreviousAccount
+              ? "Bank details changed — the previous bank is no longer eligible for payouts until the new one is verified"
+              : "Bank details submitted for verification",
+            metadata: { ...bankChangeMeta(change, kyc.bank.maskedAccount), bankChangeStarted: true, previousAccountReplaced: hadPreviousAccount },
+          });
+        });
+      } finally {
+        pre.endSession();
+      }
+    }
+  }
+
   const session = await mongoose.startSession();
   try {
     session.startTransaction();
 
-    const result = cashfreeConfigured()
-      ? await verifyBankCashfree({ accountNumber, ifsc, accountHolder })
-      : await verifyBankManual({ accountNumber, ifsc, bankName, accountHolder });
+    const providerOn = cashfreeConfigured();
+    const result = providerOn
+      ? await verifyBankCashfree({ accountNumber, ifsc, accountHolder: submittedName })
+      : await verifyBankManual({ accountNumber, ifsc, bankName, accountHolder: submittedName });
 
-    kyc.bank.accountHolder    = accountHolder;
-    kyc.bank.encryptedAccount = encrypt(accountNumber);
-    kyc.bank.maskedAccount    = maskAccount(accountNumber);
-    kyc.bank.ifsc             = ifsc;
-    kyc.bank.bankName         = bankName;
+    // The applicant's OWN submission (self-serve only). Admin calls leave
+    // every applicant-submitted bank field exactly as it was.
+    if (!actorIsAdmin) {
+      // KYC Phase 6 — a different account / IFSC / name than the one on
+      // record: nothing verified for the old account (holder, name check,
+      // bank verification) may survive, even if this attempt fails.
+      if (compareBankSubmission(kyc.bank, { accountNumber, ifsc, accountHolder }).identityChanged) {
+        invalidateBankVerification(kyc);
+      }
+      kyc.bank.accountHolder    = accountHolder;
+      kyc.bank.encryptedAccount = encrypt(accountNumber);
+      kyc.bank.maskedAccount    = maskAccount(accountNumber);
+      kyc.bank.ifsc             = ifsc;
+      kyc.bank.bankName         = bankName;
+    }
+    const boundTo = { maskedAccount: kyc.bank.maskedAccount, ifsc: kyc.bank.ifsc };
 
-    kyc.verification.bank.status            = result.status;
-    kyc.verification.bank.verified          = result.success;
-    kyc.verification.bank.verifiedAt        = result.success ? new Date() : null;
+    // ── Holder name decision ──
+    //   account invalid               → FAILED; holder untouched
+    //   provider DIRECT_MATCH         → verified, holder = bank's name
+    //   provider partial / no name    → INCONCLUSIVE: PENDING manual review
+    //   provider NO_MATCH             → MISMATCH: FAILED unless an admin
+    //                                   records an evidence-based exception
+    //   no provider (manual, admin)   → admin review with evidence required
+    let check = BANK_HOLDER_CHECK.NOT_CHECKED;
+    let why = null;
+    let holder = null;
+    const pd = result.data ?? {};
+    if (result.success && providerOn) {
+      ({ check, why } = classifyProviderNameMatch(pd));
+      kyc.bank.nameCheck = {
+        result: check,
+        nameAtBank:      pd.nameAtBank ? String(pd.nameAtBank).slice(0, 200) : null,
+        nameMatchScore:  pd.nameMatchScore != null ? String(pd.nameMatchScore).slice(0, 20) : null,
+        nameMatchResult: pd.nameMatchResult ? String(pd.nameMatchResult).slice(0, 40) : null,
+        providerRef:     result.providerRef ?? null,
+        checkedAt:       new Date(),
+        ...boundTo,
+      };
+      if (check === BANK_HOLDER_CHECK.MATCH) {
+        holder = { name: String(pd.nameAtBank).trim(), source: BANK_HOLDER_SOURCE.PROVIDER_NAME_MATCH, exceptionType: null };
+      }
+    } else if (result.success && !providerOn && !holderReview) {
+      throw new AppError(
+        "Manual bank verification needs the account holder name as shown on the bank evidence",
+        400, "BANK_HOLDER_NAME_REQUIRED"
+      );
+    }
+    if (result.success && !holder && actorIsAdmin && holderReview) {
+      holder = decideManualHolderReview({
+        nameOnEvidence: holderReview.nameOnEvidence,
+        submittedName,
+        providerCheck:  providerOn ? check : null,
+        nameAtBank:     providerOn ? pd.nameAtBank : null,
+        exceptionType:  holderReview.exceptionType ?? null,
+      });
+    }
+
+    const verified = result.success && !!holder;
+    let status, remarks;
+    if (!result.success) {
+      status = result.status; remarks = result.remarks;
+    } else if (verified) {
+      status = VERIFICATION_STATUS.VERIFIED;
+      remarks = holder.source === BANK_HOLDER_SOURCE.PROVIDER_NAME_MATCH ? result.remarks
+        : `Bank verified by ${actorRole ?? "admin"} — holder name ${holder.source === BANK_HOLDER_SOURCE.MANUAL_EXCEPTION ? `exception (${holder.exceptionType})` : "confirmed"} from evidence`;
+    } else if (check === BANK_HOLDER_CHECK.MISMATCH) {
+      status = VERIFICATION_STATUS.FAILED;
+      remarks = "Bank account is valid, but the name on the account does not match the submitted name. An admin can review it with a cancelled cheque or passbook.";
+    } else {
+      status = VERIFICATION_STATUS.PENDING;
+      remarks = `Bank account is valid, but the account holder name could not be confirmed automatically (${why}). It needs a manual review with a cancelled cheque or passbook.`;
+    }
+
+    kyc.verification.bank.status            = status;
+    kyc.verification.bank.verified          = verified;
+    kyc.verification.bank.verifiedAt        = verified ? new Date() : null;
     kyc.verification.bank.verifiedBy        = actorIsAdmin ? actorId : null;
     kyc.verification.bank.verificationSource = result.source;
-    kyc.verification.bank.remarks           = result.remarks;
+    kyc.verification.bank.remarks           = remarks;
+    stampEvidence(kyc.verification.bank, { actorIsAdmin, actorRole, evidence });
 
-    kyc.bank.pennyDropStatus = result.success ? "SUCCESS" : "FAILED";
+    // A failed or inconclusive attempt never touches the verified holder.
+    if (verified) {
+      const manual = holder.source !== BANK_HOLDER_SOURCE.PROVIDER_NAME_MATCH;
+      kyc.bank.verifiedHolder = {
+        name:                holder.name,
+        source:              holder.source,
+        exceptionType:       holder.exceptionType ?? null,
+        ...boundTo,
+        providerRef:         result.providerRef ?? null,
+        verifiedBy:          actorIsAdmin ? actorId : null,
+        verifiedByRole:      actorRole ?? null,
+        verifiedAt:          new Date(),
+        evidenceDocumentIds: manual || actorIsAdmin ? (evidence?.documentIds ?? []) : [],
+        reason:              manual || actorIsAdmin ? (evidence?.reason ?? null) : null,
+      };
+    }
+
+    kyc.bank.pennyDropStatus = verified ? "SUCCESS" : (result.success && check !== BANK_HOLDER_CHECK.MISMATCH ? "PENDING" : "FAILED");
     kyc.bank.pennyDropRef    = result.providerRef ?? kyc.bank.pennyDropRef;
 
     kyc.verificationLevel = calcLevel(kyc.verification);
@@ -252,16 +497,36 @@ export const verifyBank = async ({
 
     await log(session, {
       kycId: kyc._id, ownerId: kyc.ownerId,
-      action: result.success ? VERIFICATION_ACTION.BANK_VERIFIED : VERIFICATION_ACTION.DOCUMENT_REJECTED,
+      action: verified ? VERIFICATION_ACTION.BANK_VERIFIED : VERIFICATION_ACTION.DOCUMENT_REJECTED,
       source: result.source,
       triggeredBy: actorId, triggeredByRole: actorRole,
       field: "bank", newValue: maskAccount(accountNumber),
-      success: result.success, requestId, remarks: result.remarks,
+      success: verified, requestId, remarks: evidence?.reason ?? remarks,
       providerRef: result.providerRef ?? null,
+      // Audit of the holder-name decision — results and flags only, no
+      // names or account numbers in the log.
+      metadata: {
+        ...(evidenceMeta(evidence) ?? {}),
+        holderName: {
+          accountValid:    !!result.success,
+          check,
+          nameMatchResult: pd.nameMatchResult ?? null,
+          nameMatchScore:  pd.nameMatchScore != null ? String(pd.nameMatchScore) : null,
+          decision:        verified ? holder.source : (result.success ? (check === BANK_HOLDER_CHECK.MISMATCH ? "MISMATCH" : "MANUAL_REVIEW_REQUIRED") : "ACCOUNT_INVALID"),
+          exceptionType:   verified ? (holder.exceptionType ?? null) : null,
+          manualReview:    !!(verified && holder.source !== BANK_HOLDER_SOURCE.PROVIDER_NAME_MATCH),
+        },
+      },
     });
 
     await session.commitTransaction();
-    return { success: result.success, result, kyc };
+    return {
+      success: verified,
+      result: { ...result, status, remarks },
+      kyc,
+      holderCheck: check,
+      reviewRequired: result.success && !verified,
+    };
   } catch (err) {
     await session.abortTransaction();
     throw err;

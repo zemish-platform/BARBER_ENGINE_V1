@@ -32,6 +32,9 @@
 import mongoose from "mongoose";
 import {
     APPLICANT_TYPE,
+    BANK_HOLDER_CHECK,
+    BANK_HOLDER_EXCEPTION,
+    BANK_HOLDER_SOURCE,
     KYC_STATUS,
     RISK_FLAG,
     VERIFICATION_LEVEL,
@@ -49,6 +52,11 @@ const VerificationSchema = new mongoose.Schema({
   verificationSource: { type: String,  enum: Object.values(VERIFICATION_SOURCE), default: null },
   remarks:            { type: String,  default: null, maxlength: 500 },
   reverifyAfter:      { type: Date,    default: null },
+  // KYC Phase 1 — MANUAL verification evidence (additive). The KYCDocument
+  // ids the admin cited, their role at the time, and their reason. The
+  // central payout engine refuses a MANUAL component without evidence.
+  evidenceDocumentIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument" }],
+  verifiedByRole:      { type: String,  default: null },
 }, { _id: false });
 
 // ─── Identity Value Sub-Schema ───────────────────────────
@@ -140,6 +148,43 @@ const KYCSchema = new mongoose.Schema(
       bankName:         { type: String, default: null },
       pennyDropStatus:  { type: String, enum: ["NOT_INITIATED", "PENDING", "SUCCESS", "FAILED"], default: "NOT_INITIATED" },
       pennyDropRef:     { type: String, default: null },
+
+      // ── Bank holder-name fix (additive) ──
+      // `accountHolder` above is the name the APPLICANT submitted and is
+      // never rewritten by an admin or a provider. The two records below
+      // hold what the bank / an authorised reviewer said about it.
+      //
+      // Latest provider name check (Cashfree name_at_bank /
+      // name_match_score / name_match_result), bound to the account it
+      // was made on. Audit/display only — never a payout input.
+      nameCheck: {
+        result:          { type: String, enum: Object.values(BANK_HOLDER_CHECK), default: BANK_HOLDER_CHECK.NOT_CHECKED },
+        nameAtBank:      { type: String, default: null, maxlength: 200 },
+        nameMatchScore:  { type: String, default: null, maxlength: 20 },
+        nameMatchResult: { type: String, default: null, maxlength: 40 },
+        providerRef:     { type: String, default: null },
+        checkedAt:       { type: Date,   default: null },
+        maskedAccount:   { type: String, default: null },
+        ifsc:            { type: String, default: null },
+      },
+      // The ONLY name a payout beneficiary may carry. Written only by a
+      // successful verification (provider DIRECT_MATCH, or an admin
+      // review with evidence); a failed or inconclusive check leaves it
+      // untouched. Bound to the account it was verified on — a changed
+      // account makes it unusable until re-verified.
+      verifiedHolder: {
+        name:                { type: String, default: null, maxlength: 200 },
+        source:              { type: String, enum: [...Object.values(BANK_HOLDER_SOURCE), null], default: null },
+        exceptionType:       { type: String, enum: [...Object.values(BANK_HOLDER_EXCEPTION), null], default: null },
+        maskedAccount:       { type: String, default: null },
+        ifsc:                { type: String, default: null },
+        providerRef:         { type: String, default: null },
+        verifiedBy:          { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+        verifiedByRole:      { type: String, default: null },
+        verifiedAt:          { type: Date,   default: null },
+        evidenceDocumentIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument" }],
+        reason:              { type: String, default: null, maxlength: 500 },
+      },
     },
 
     ///////////////////////////////////////////////////
@@ -176,6 +221,7 @@ const KYCSchema = new mongoose.Schema(
       cancelledCheque: { type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument", default: null },
       gstCertificate:  { type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument", default: null },
       selfie:          { type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument", default: null },
+      livenessVideo:   { type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument", default: null }, // KYC Phase 1
       other:           [{ type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument" }],
     },
 
@@ -240,6 +286,28 @@ const KYCSchema = new mongoose.Schema(
       rejectReason: { type: String, default: null, maxlength: 500 },
       notes:        { type: String, default: null, maxlength: 1000 },
     },
+
+    ///////////////////////////////////////////////////
+    // RE-UPLOAD REQUESTS (KYC Phase 5 — additive)
+    // One entry per admin "request re-upload". Open while fulfilledAt is
+    // null; closed by the applicant's next upload of that document. Kept
+    // forever as history — see services/kycReupload.service.js.
+    ///////////////////////////////////////////////////
+    reuploadRequests: {
+      type: [{
+        _id: false,
+        documentKey:         { type: String, required: true },
+        reason:              { type: String, default: null, maxlength: 500 },
+        requestedBy:         { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
+        requestedByRole:     { type: String, default: null },
+        requestedAt:         { type: Date, default: null },
+        previousDocumentId:  { type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument", default: null },
+        fulfilledDocumentId: { type: mongoose.Schema.Types.ObjectId, ref: "KYCDocument", default: null },
+        fulfilledAt:         { type: Date, default: null },
+      }],
+      default: [],
+    },
+    resubmittedAt: { type: Date, default: null },
 
     ///////////////////////////////////////////////////
     // TIMELINE

@@ -63,13 +63,15 @@ export const isCashfreePayoutConfigured = () => {
 const webhookSecret = () => process.env.CASHFREE_PAYOUT_WEBHOOK_SECRET || process.env.CASHFREE_PAYOUT_CLIENT_SECRET || "";
 
 // Deterministic per payout — Cashfree transfer_id: <=40 chars, [A-Za-z0-9_-].
-export const buildTransferId = (payoutId) => `FAP_${String(payoutId)}`;
+// KYC Phase 1 (salon automatic payout) — the prefix tells payout kinds apart
+// in webhooks/reconciliation: FAP_ = Field Agent payout, SAP_ = Salon payout.
+export const buildTransferId = (payoutId, prefix = "FAP") => `${prefix}_${String(payoutId)}`;
 
 // Deterministic per (agent, account, IFSC): the SAME bank account always maps to
 // the SAME Cashfree beneficiary (reuse), and a changed account maps to a new one.
 // [A-Za-z0-9_], well under Cashfree's 50-char limit.
-export const buildBeneficiaryId = ({ fieldAgentId, accountNumber, ifsc }) =>
-  `FAB_${String(fieldAgentId)}_${crypto.createHash("sha256").update(`${accountNumber}|${ifsc}`).digest("hex").slice(0, 12)}`;
+export const buildBeneficiaryId = ({ fieldAgentId, ownerKey, accountNumber, ifsc, prefix = "FAB" }) =>
+  `${prefix}_${String(ownerKey ?? fieldAgentId)}_${crypto.createHash("sha256").update(`${accountNumber}|${ifsc}`).digest("hex").slice(0, 12)}`;
 
 export const paiseToRupees = (paise) => Number((paise / 100).toFixed(2));
 
@@ -134,7 +136,7 @@ export const createTransfer = ({ transferId, amountInPaise, beneficiaryId, remar
     transfer_amount:   paiseToRupees(amountInPaise),
     transfer_currency: "INR",
     transfer_mode:     "banktransfer",
-    transfer_remarks:  remarks || "Zemish Field Agent payout",
+    transfer_remarks:  remarks || "Zemish payout",
     beneficiary_details: { beneficiary_id: beneficiaryId },
   });
 

@@ -47,6 +47,7 @@
  * completely unmodified by this addition.
  */
 
+import { assertMeetsPayoutMinimum } from "../../fieldAgent/services/commercialPolicy.service.js";
 import mongoose from "mongoose";
 import GenericPayoutRequest from "../models/GenericPayoutRequest.js";
 import { resolveVerifiedBankSnapshotForEntity } from "./payoutKycResolver.service.js";
@@ -85,6 +86,8 @@ export const requestGenericPayout = async ({ entityType, entityId, amountInPaise
   }
   if (!entityId) throw Errors.badRequest("entityId is required");
   if (!idempotencyKey) throw Errors.badRequest("idempotencyKey is required");
+  // KYC Phase 1 — central minimum (published commercial policy).
+  await assertMeetsPayoutMinimum(amountInPaise);
   integerOrThrow(amountInPaise);
 
   // Idempotency pre-check — the unique compound index on

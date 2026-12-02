@@ -58,6 +58,7 @@ export const validateRequestReupload = (body = {}) => {
   const VALID_DOCS = [
     "panCard", "aadhaarFront", "aadhaarBack",
     "cancelledCheque", "gstCertificate", "selfie",
+    "livenessVideo", // KYC Phase 1 — manual liveness evidence
   ]
 
   // documentType check

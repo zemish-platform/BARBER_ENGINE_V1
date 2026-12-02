@@ -17,6 +17,7 @@
 import express from "express";
 import { verifyWebhookSignature } from "../../../services/settlement/cashfree/cashfreePayoutClient.js";
 import { handlePayoutWebhookEvent } from "../services/fieldAgentAutoPayout.service.js";
+import { SALON_TRANSFER_PREFIX, handleSalonPayoutWebhookEvent } from "../../payout/services/salonCashfreePayout.service.js";
 import logger from "../../../utils/logger.js";
 
 const router = express.Router();
@@ -42,7 +43,12 @@ router.post("/", express.raw({ type: "*/*", limit: "1mb" }), async (req, res) =>
   }
 
   try {
-    const outcome = await handlePayoutWebhookEvent(payload);
+    // KYC Phase 1 — one signature-verified endpoint for both payout kinds:
+    // SAP_ transfers are salon payouts, FAP_ are Field Agent payouts.
+    const transferId = String(payload?.data?.transfer_id || payload?.transfer_id || "");
+    const outcome = transferId.startsWith(`${SALON_TRANSFER_PREFIX}_`)
+      ? await handleSalonPayoutWebhookEvent(payload)
+      : await handlePayoutWebhookEvent(payload);
     return res.status(200).json({ success: true, handled: !!outcome?.handled });
   } catch (err) {
     logger.error("[CashfreePayoutWebhook] processing failed", { message: err.message });

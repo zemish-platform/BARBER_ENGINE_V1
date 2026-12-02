@@ -76,6 +76,11 @@ jobs:
       - name: Cashfree credential separation (stubbed fetch and database; no network)
         run: node scripts/verifyCashfreeCredentialSeparation.js
 
+      # Pure rules + static wiring of the central payout-eligibility engine (KYC Phase 1 — P0 payout
+      # security): every payout path must call it. No database, no network.
+      - name: Central payout eligibility rules + wiring (pure; no database, no network)
+        run: node scripts/verifyPayoutEligibilityRules.js
+
       - name: App import smoke test (no database, no Redis, no network connections)
         env:
           NODE_ENV: test
@@ -147,6 +152,42 @@ jobs:
         env:
           ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_wallet_topup?replicaSet=rsz
         run: node scripts/verifyWalletTopupCredit.js
+
+      - name: Payout KYC gate — every payout path (scripts/verifyPayoutKycGate.js)
+        if: success() || failure()
+        env:
+          ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_payout_kyc?replicaSet=rsz
+        run: node scripts/verifyPayoutKycGate.js
+
+      - name: KYC owner verification, manual evidence, private documents (scripts/verifyKycOwnerVerificationAndEvidence.js)
+        if: success() || failure()
+        env:
+          ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_kyc_owner?replicaSet=rsz
+        run: node scripts/verifyKycOwnerVerificationAndEvidence.js
+
+      - name: KYC re-upload lifecycle (scripts/verifyKycReuploadLifecycle.js)
+        if: success() || failure()
+        env:
+          ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_kyc_reupload?replicaSet=rsz
+        run: node scripts/verifyKycReuploadLifecycle.js
+
+      - name: Bank account holder-name security (scripts/verifyBankHolderNameSecurity.js)
+        if: success() || failure()
+        env:
+          ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_bank_holder?replicaSet=rsz
+        run: node scripts/verifyBankHolderNameSecurity.js
+
+      - name: KYC Phase 6 completion — bank resubmission, Field Agent cheque, wallet reasons, admin snapshot (scripts/verifyKycPhase6Completion.js)
+        if: success() || failure()
+        env:
+          ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_kyc_phase6?replicaSet=rsz
+        run: node scripts/verifyKycPhase6Completion.js
+
+      - name: Salon automatic Cashfree payout + central minimum (scripts/verifySalonCashfreePayout.js)
+        if: success() || failure()
+        env:
+          ZTEST_MONGO_URI: mongodb://127.0.0.1:37217/ztest_salon_cf?replicaSet=rsz
+        run: node scripts/verifySalonCashfreePayout.js
 
       - name: Container logs on failure
         if: failure()

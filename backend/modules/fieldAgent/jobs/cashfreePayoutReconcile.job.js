@@ -11,6 +11,7 @@
  */
 
 import { reconcileCashfreePayouts } from "../services/fieldAgentAutoPayout.service.js";
+import { reconcileSalonCashfreePayouts } from "../../payout/services/salonCashfreePayout.service.js";
 import logger from "../../../utils/logger.js";
 import { recordStart, recordSuccess, recordFailure } from "../../../jobs/jobHeartbeat.js";
 
@@ -27,6 +28,10 @@ const tick = async () => {
     recordStart("cashfreePayoutReconcile", { intervalMs: INTERVAL_MS });
     const res = await reconcileCashfreePayouts();
     if (res.checked > 0) logger.info(`${JOB_NAME} tick`, res);
+    // KYC Phase 1 — same job (same schedule, same allow-list name) also
+    // resolves in-flight automatic SALON payouts (SAP_ transfers).
+    const salonRes = await reconcileSalonCashfreePayouts();
+    if (salonRes.checked > 0) logger.info(`${JOB_NAME} salon tick`, salonRes);
     recordSuccess("cashfreePayoutReconcile");
   } catch (err) {
     logger.error(`${JOB_NAME} tick failed`, { message: err.message });

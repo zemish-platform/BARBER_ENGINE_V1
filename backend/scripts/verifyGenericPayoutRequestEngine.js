@@ -103,8 +103,35 @@ const withSession = async (fn) => {
   }
 };
 
+// KYC Phase 1 — a payout now needs the central eligibility bar (overall
+// VERIFIED + unexpired, PAN/Aadhaar/Bank/Face/Liveness genuinely verified,
+// penny-drop SUCCESS, full bank details). Fixtures that are meant to be
+// payout-ready get exactly that; the bank values each fixture sets stay.
+const PAYOUT_READY_COMPONENTS = ["pan", "aadhaar", "bank", "face", "liveness"];
+const payoutReady = (doc) => ({
+  ...doc,
+  status: "VERIFIED",
+  expiresAt: new Date(Date.now() + 300 * 24 * 60 * 60 * 1000),
+  bank: { ...doc.bank, pennyDropStatus: "SUCCESS", /* bank holder-name fix */ verifiedHolder: { name: doc.bank?.accountHolder, source: "PROVIDER_NAME_MATCH", maskedAccount: doc.bank?.maskedAccount, ifsc: doc.bank?.ifsc }, encryptedAccount: "ztest-not-a-real-ciphertext" },
+  verification: Object.fromEntries(PAYOUT_READY_COMPONENTS.map((f) => [f, { status: "VERIFIED", verified: true, verifiedAt: new Date(Date.now() - 60000), verificationSource: "CASHFREE" }])),
+});
+
 const run = async () => {
   await connectDB();
+  // KYC Phase 1 (Phase 3) — every payout request now reads the PUBLISHED
+  // commercial policy's minimumPayoutInPaise (fails safe without one). If
+  // the target DB has no published policy, publish a fixture one through the
+  // existing Revenue Settings service with the ₹100 minimum these legacy
+  // amounts were written for, and remove it again at the end.
+  const { default: __CPV } = await import("../modules/fieldAgent/models/CommercialPolicyVersion.js");
+  const { updateRevenueSettings: __publishPolicy } = await import("../modules/fieldAgent/services/revenueConfig.service.js");
+  let __fixturePolicyIds = [];
+  if ((await __CPV.countDocuments({ status: "PUBLISHED" })) === 0) {
+    const __before = new Set((await __CPV.find().select("_id").lean()).map((v) => String(v._id)));
+    await __publishPolicy({ adminId: new (await import("mongoose")).default.Types.ObjectId(), acquisitionRewardInPaise: 50000, recoveryPercentage: 10, minimumPayoutInPaise: 10000, autoPayoutEnabled: false });
+    __fixturePolicyIds = (await __CPV.find().select("_id").lean()).map((v) => String(v._id)).filter((id) => !__before.has(id));
+  }
+  globalThis.__cleanupFixturePolicy = async () => { if (__fixturePolicyIds.length) await __CPV.deleteMany({ _id: { $in: __fixturePolicyIds } }); };
 
   try {
     const payoutRequestCountBefore = await PayoutRequest.countDocuments({});
@@ -123,13 +150,13 @@ const run = async () => {
       isDeleted: false,
     });
     fixtureSalonIds.push(salon._id);
-    const salonKyc = await KYC.create({
+    const salonKyc = await KYC.create(payoutReady({
       ownerId: owner._id,
       applicantType: "OWNER",
       status: "VERIFIED",
       bank: { accountHolder: `${P}OWNER`, maskedAccount: "XXXX1111", ifsc: "HDFC0000001", bankName: "HDFC Bank", pennyDropStatus: "NOT_INITIATED" },
       verification: { bank: { status: "VERIFIED", verified: true, verifiedAt: new Date() } },
-    });
+    }));
     fixtureKycIds.push(salonKyc._id);
     fixtureWalletEntities.push({ entityType: PAYOUT_ENTITY_TYPE.SALON, entityId: salon._id });
 
@@ -138,13 +165,13 @@ const run = async () => {
     fixtureUserIds.push(acqUser._id);
     const acqAgent = await FieldAgent.create({ userRef: acqUser._id, applicationRef: oid(), agentCode: `FA-99999999-${Math.floor(Math.random() * 900000) + 100000}`, operationalStatus: "ACTIVE", commercialPath: "ACQUISITION_AGENT" });
     fixtureFieldAgentIds.push(acqAgent._id);
-    const acqKyc = await KYC.create({
+    const acqKyc = await KYC.create(payoutReady({
       ownerId: acqUser._id,
       applicantType: "FIELD_AGENT",
       status: "VERIFIED",
       bank: { accountHolder: `${P}ACQUSER`, maskedAccount: "XXXX2222", ifsc: "ICIC0000002", bankName: "ICICI Bank", pennyDropStatus: "SUCCESS" },
       verification: { bank: { status: "NOT_SUBMITTED", verified: false } },
-    });
+    }));
     fixtureKycIds.push(acqKyc._id);
     fixtureWalletEntities.push({ entityType: PAYOUT_ENTITY_TYPE.ACQUISITION_AGENT, entityId: acqAgent._id });
 
@@ -153,13 +180,13 @@ const run = async () => {
     fixtureUserIds.push(tpUser._id);
     const tpAgent = await FieldAgent.create({ userRef: tpUser._id, applicationRef: oid(), agentCode: `FA-99999999-${Math.floor(Math.random() * 900000) + 100000}`, operationalStatus: "ACTIVE", commercialPath: "TERRITORY_PARTNER" });
     fixtureFieldAgentIds.push(tpAgent._id);
-    const tpKyc = await KYC.create({
+    const tpKyc = await KYC.create(payoutReady({
       ownerId: tpUser._id,
       applicantType: "FIELD_AGENT",
       status: "VERIFIED",
       bank: { accountHolder: `${P}TPUSER`, maskedAccount: "XXXX3333", ifsc: "SBIN0000003", bankName: "SBI", pennyDropStatus: "SUCCESS" },
       verification: { bank: { status: "NOT_SUBMITTED", verified: false } },
-    });
+    }));
     fixtureKycIds.push(tpKyc._id);
     fixtureWalletEntities.push({ entityType: PAYOUT_ENTITY_TYPE.TERRITORY_PARTNER, entityId: tpAgent._id });
 
@@ -187,14 +214,14 @@ const run = async () => {
 
     // ═══ SCENARIO A — SALON, verified via verification.bank.verified ═══
     const reqA = await requestGenericPayout({ entityType: PAYOUT_ENTITY_TYPE.SALON, entityId: salon._id, amountInPaise: 20000, idempotencyKey: `${P}salon:req1`, triggeredBy: "OWNER", triggeredById: owner._id });
-    check("A1. SALON withdrawal request succeeds (KYC verified via verification.bank.verified)", reqA?.status === "REQUESTED" && reqA.amountInPaise === 20000, reqA);
+    check("A1. SALON withdrawal request succeeds (central payout eligibility satisfied)", reqA?.status === "REQUESTED" && reqA.amountInPaise === 20000, reqA);
     check("A2. bankSnapshot correctly captured from KYC", reqA?.bankSnapshot?.maskedAccount === "XXXX1111" && reqA.bankSnapshot.ifsc === "HDFC0000001", reqA?.bankSnapshot);
     let salonWallet = await WalletBalanceService.getWallet({ entityType: PAYOUT_ENTITY_TYPE.SALON, entityId: salon._id });
     check("A3. AVAILABLE → LOCKED atomically: ₹300.00 AVAILABLE remains, ₹200.00 LOCKED", salonWallet?.availableBalanceInPaise === 30000 && salonWallet?.lockedBalanceInPaise === 20000, salonWallet);
 
     // ═══ SCENARIO B — ACQUISITION_AGENT, verified via pennyDropStatus ═══
     const reqB = await requestGenericPayout({ entityType: PAYOUT_ENTITY_TYPE.ACQUISITION_AGENT, entityId: acqAgent._id, amountInPaise: 15000, idempotencyKey: `${P}acq:req1`, triggeredBy: "FIELD_AGENT", triggeredById: acqUser._id });
-    check("B1. ACQUISITION_AGENT withdrawal succeeds via the OTHER verification signal (bank.pennyDropStatus=SUCCESS) — universal resolver accepts either signal", reqB?.status === "REQUESTED", reqB);
+    check("B1. ACQUISITION_AGENT withdrawal succeeds — central eligibility (all components verified), same resolver as SALON", reqB?.status === "REQUESTED", reqB);
     let acqWallet = await WalletBalanceService.getWallet({ entityType: PAYOUT_ENTITY_TYPE.ACQUISITION_AGENT, entityId: acqAgent._id });
     check("B2. ACQUISITION_AGENT wallet: ₹350.00 AVAILABLE remains, ₹150.00 LOCKED", acqWallet?.availableBalanceInPaise === 35000 && acqWallet?.lockedBalanceInPaise === 15000, acqWallet);
 
@@ -209,7 +236,7 @@ const run = async () => {
     try {
       await requestGenericPayout({ entityType: PAYOUT_ENTITY_TYPE.ACQUISITION_AGENT, entityId: unverifiedAgent._id, amountInPaise: 10000, idempotencyKey: `${P}unver:req1` });
     } catch (e) { unverifiedErr = e; }
-    check("D1. Unverified KYC → rejected (forbidden)", /verified/i.test(unverifiedErr?.message || ""), unverifiedErr?.message);
+    check("D1. Unverified KYC → rejected (403 PAYOUT_KYC_INELIGIBLE from the central eligibility engine)", unverifiedErr?.statusCode === 403 && unverifiedErr?.code === "PAYOUT_KYC_INELIGIBLE", { code: unverifiedErr?.code, message: unverifiedErr?.message });
     const unverifiedWallet = await WalletBalanceService.getWallet({ entityType: PAYOUT_ENTITY_TYPE.ACQUISITION_AGENT, entityId: unverifiedAgent._id });
     check("D2. Wallet balance completely unchanged — no partial hold (still ₹500.00 AVAILABLE, ₹0 LOCKED)", unverifiedWallet?.availableBalanceInPaise === 50000 && unverifiedWallet?.lockedBalanceInPaise === 0, unverifiedWallet);
     check("D3. NO GenericPayoutRequest document created for the rejected attempt", (await GenericPayoutRequest.countDocuments({ entityId: unverifiedAgent._id })) === 0);
@@ -221,13 +248,13 @@ const run = async () => {
     fixtureUserIds.push(overdraftUser._id);
     const overdraftAgent = await FieldAgent.create({ userRef: overdraftUser._id, applicationRef: oid(), agentCode: `FA-99999999-${Math.floor(Math.random() * 900000) + 100000}`, operationalStatus: "ACTIVE", commercialPath: "TERRITORY_PARTNER" });
     fixtureFieldAgentIds.push(overdraftAgent._id);
-    const overdraftKyc = await KYC.create({
+    const overdraftKyc = await KYC.create(payoutReady({
       ownerId: overdraftUser._id,
       applicantType: "FIELD_AGENT",
       status: "VERIFIED",
       bank: { accountHolder: `${P}OVERDRAFT`, maskedAccount: "XXXX5555", ifsc: "SBIN0000005", bankName: "SBI", pennyDropStatus: "SUCCESS" },
       verification: { bank: { status: "NOT_SUBMITTED", verified: false } },
-    });
+    }));
     fixtureKycIds.push(overdraftKyc._id);
     fixtureWalletEntities.push({ entityType: PAYOUT_ENTITY_TYPE.TERRITORY_PARTNER, entityId: overdraftAgent._id });
     await withSession((session) =>
@@ -246,7 +273,7 @@ const run = async () => {
     // ═══ SCENARIO F — one open payout request per entity ═══════════════
     let openConflictErr;
     try {
-      await requestGenericPayout({ entityType: PAYOUT_ENTITY_TYPE.SALON, entityId: salon._id, amountInPaise: 5000, idempotencyKey: `${P}salon:req2` });
+      await requestGenericPayout({ entityType: PAYOUT_ENTITY_TYPE.SALON, entityId: salon._id, amountInPaise: 10000, idempotencyKey: `${P}salon:req2` });
     } catch (e) { openConflictErr = e; }
     check("F1. A second request while one is OPEN is rejected (service-level check)", /pending/i.test(openConflictErr?.message || ""), openConflictErr?.message);
     // DB-level backstop — bypass the service, attempt a direct duplicate create.
@@ -290,6 +317,7 @@ const run = async () => {
     fail++; results.push(`❌ UNEXPECTED ERROR — ${err.stack || err}`);
   } finally {
     await purgeFixtures().catch((e) => results.push(`⚠️ purge error ${e.message}`));
+    await globalThis.__cleanupFixturePolicy?.().catch(() => {});
     await mongoose.disconnect();
   }
   console.log(results.join("\n"));

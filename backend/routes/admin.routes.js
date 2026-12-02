@@ -63,6 +63,9 @@ import {
   verifyAadhaarHandler,
   verifyBankHandler,
   verifyPANHandler,
+  verifyFaceManualHandler,
+  verifyLivenessManualHandler,
+  viewKycDocumentHandler,
 } from "../modules/kyc/controllers/adminKyc.controller.js";
 
 import {
@@ -333,6 +336,13 @@ router.patch("/kyc/:id/request-reupload", requireAdminLevel("INDIA","STATE"),   
 router.patch("/kyc/:id/verify-pan",     requireAdminLevel("INDIA","STATE"), asyncHandler(verifyPANHandler));
 router.patch("/kyc/:id/verify-aadhaar", requireAdminLevel("INDIA","STATE"), asyncHandler(verifyAadhaarHandler));
 router.patch("/kyc/:id/verify-bank",    requireAdminLevel("INDIA","STATE"), asyncHandler(verifyBankHandler));
+
+// ── KYC — Phase 1 (P0 payout security) ───────────────────
+// Manual face / liveness with evidence; private document viewing (signed,
+// short-lived; same territory scope as the KYC detail).
+router.patch("/kyc/:id/verify-face",     requireAdminLevel("INDIA","STATE"), asyncHandler(verifyFaceManualHandler));
+router.patch("/kyc/:id/verify-liveness", requireAdminLevel("INDIA","STATE"), asyncHandler(verifyLivenessManualHandler));
+router.get  ("/kyc/:id/documents/:documentKey/view", requireAdminLevel("INDIA","STATE","DISTRICT"), asyncHandler(viewKycDocumentHandler));
 
 // ── Finance ──────────────────────────────────────────────
 router.get("/finance/summary",          requireAdminLevel("INDIA","STATE","DISTRICT"), asyncHandler(getFinanceSummary));

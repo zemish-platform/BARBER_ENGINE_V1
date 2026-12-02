@@ -50,6 +50,21 @@ import { computeAvailableBalance } from "../modules/fieldAgent/services/fieldAge
 import PayoutProviderResolver from "../services/settlement/PayoutProviderResolver.js";
 import { signWebhookForTest, verifyWebhookSignature, getPayoutBaseUrl, buildTransferId, buildBeneficiaryId } from "../services/settlement/cashfree/cashfreePayoutClient.js";
 
+// KYC Phase 1 — a payout now needs the central eligibility bar (overall
+// VERIFIED + unexpired, PAN/Aadhaar/Bank/Face/Liveness genuinely verified,
+// penny-drop SUCCESS, full bank details). Payout-ready fixtures get exactly
+// that; the bank values each fixture sets are kept as-is.
+const PAYOUT_READY_COMPONENTS = ["pan", "aadhaar", "bank", "face", "liveness"];
+const payoutReady = (doc) => ({
+  ...doc,
+  status: "VERIFIED",
+  expiresAt: new Date(Date.now() + 300 * 24 * 60 * 60 * 1000),
+  // Bank holder-name fix — verified holder bound to the fixture account.
+  bank: { encryptedAccount: "ztest-not-a-real-ciphertext", verifiedHolder: { name: doc.bank?.accountHolder, source: "PROVIDER_NAME_MATCH", maskedAccount: doc.bank?.maskedAccount, ifsc: doc.bank?.ifsc }, ...doc.bank },
+  verification: Object.fromEntries(PAYOUT_READY_COMPONENTS.map((f) => [f, { status: "VERIFIED", verified: true, verifiedAt: new Date(Date.now() - 60000), verificationSource: "CASHFREE" }])),
+});
+
+
 let pass = 0, fail = 0;
 const results = [];
 const check = (name, cond, detail) => {
@@ -167,10 +182,10 @@ const run = async () => {
         agentCode: `ZFP4D1-${label}-${Date.now()}-${Math.floor(Math.random() * 100000)}`,
         operationalStatus: "ACTIVE", commercialPath: "ACQUISITION_AGENT",
       });
-      await KYC.create({
+      await KYC.create(payoutReady({
         ownerId: user._id, applicantType: "FIELD_AGENT",
         bank: { accountHolder: `${label} Holder`, maskedAccount: `XXXX${acct.slice(-4)}`, encryptedAccount: encrypt(acct), ifsc: "HDFC0000123", bankName: "HDFC Bank", pennyDropStatus: "SUCCESS" },
-      });
+      }));
       await FieldAgentEarningLedger.create({
         bookingRef: oid(), entitlementType: "ACQUISITION", idempotencyKey: `${P}LEDGER_${oid()}`,
         fieldAgentRef: agent._id, policySource: "NATIONAL", policyVersionRef: oid(), appliedRatePercent: 10,
@@ -372,15 +387,19 @@ const run = async () => {
     const d6 = await fetchP(p6._id);
     check("S6.2 reconcile: 404 → re-sent with the SAME transfer_id → PAID (exactly one transfer)", d6.status === "PAID" && d6.utr === "UTRRESEND001" && [...stub.transfers.keys()].filter((k) => k === buildTransferId(p6._id)).length === 1, d6);
 
-    // S7 — bank changed since request → falls back to MANUAL approval
+    // S7 — bank changed since request (not re-verified). Bank holder-name
+    // fix: the verified holder is bound to the account it was verified
+    // on, so central eligibility now refuses the approval outright
+    // (previously it fell back to a MANUAL payout to the changed account).
     const s7 = await mkAgent("S7", ACCT.OK);
     const p7 = await withdraw(s7, 50000);
     await KYC.updateOne({ ownerId: s7.user._id }, { $set: { "bank.ifsc": "ICIC0000999" } });
     const callsBefore = cfCalls();
     r = await approve(p7._id);
-    check("S7 bank changed since request → provider falls back to MANUAL, Cashfree never called", r.status === 200 && r.data.data.payout.payoutProvider === "MANUAL" && r.data.data.payout.status === "PROCESSING" && cfCalls() === callsBefore, r.data?.data?.payout);
-    r = await call(`${ADMIN}/${p7._id}/manual-result`, adminToken, { method: "PATCH", body: { success: true, utr: `${P}MANUALUTR7` } });
-    check("S7.1 …and it is finished through the untouched manual path", r.status === 200 && r.data.data.payout.status === "PAID");
+    check("S7 bank changed since request → approval refused PAYOUT_KYC_INELIGIBLE (holder not verified for this account), Cashfree never called",
+      r.status >= 400 && r.data?.code === "PAYOUT_KYC_INELIGIBLE" && JSON.stringify(r.data).includes("BANK_HOLDER_ACCOUNT_MISMATCH") && cfCalls() === callsBefore, { status: r.status, body: r.data });
+    const d7 = await fetchP(p7._id);
+    check("S7.1 …and the payout is untouched (still REQUESTED, nothing sent)", d7.status === "REQUESTED" && !d7.providerTransferId, { status: d7.status });
 
     // Concurrency — two simultaneous approvals → one transfer
     const sc = await mkAgent("CONC", ACCT.CONC);

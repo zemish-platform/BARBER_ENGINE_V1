@@ -14,7 +14,16 @@ const KYCDocumentSchema = new mongoose.Schema(
     documentType: { type: String, enum: Object.values(DOCUMENT_TYPE), required: true, index: true },
 
     // ── File Storage ─────────────────────────────────
-    originalUrl:    { type: String, default: null }, // Cloudinary/S3
+    originalUrl:    { type: String, default: null }, // LEGACY public URL (pre KYC Phase 1). New uploads: null.
+    // KYC Phase 1 — private storage reference (Cloudinary type:"authenticated").
+    // Never a URL; a short-lived signed URL is minted only for authorised
+    // viewers (kycDocumentStorage.service.js).
+    storage: {
+      provider:     { type: String, default: null },
+      publicId:     { type: String, default: null },
+      resourceType: { type: String, default: null },
+      deliveryType: { type: String, default: null },
+    },
     compressedUrl:  { type: String, default: null },
     thumbnailUrl:   { type: String, default: null },
     mimeType:       { type: String, default: null },

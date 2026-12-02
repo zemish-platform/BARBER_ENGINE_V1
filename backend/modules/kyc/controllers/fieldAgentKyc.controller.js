@@ -9,6 +9,8 @@
  */
 
 import { Errors, successResponse } from "../../../utils/response.js";
+import { kycDocumentStorageState } from "../services/kycDocumentStorage.service.js";
+import { applicantHolderStatus } from "../services/bankHolderName.service.js";
 import VerificationLog from "../models/VerificationLog.js";
 import {
     attachFieldAgentDocument,
@@ -33,14 +35,14 @@ const forwardServiceError = (err, next) => {
 };
 
 // ─── Document fields on the Field Agent's KYC record ────────────────
-const DOCUMENT_FIELDS = ["panCard", "aadhaarFront", "aadhaarBack", "selfie"];
+const DOCUMENT_FIELDS = ["panCard", "aadhaarFront", "aadhaarBack", "selfie", "livenessVideo", "cancelledCheque"];
 
 // ─── Field Agent-safe DTO — no admin-only fields (risk.*, review.assignedTo/notes) ──
 const toFieldAgentKYCDTO = async (kyc) => {
   await kyc.populate(
     DOCUMENT_FIELDS.map((field) => ({
       path:   `documents.${field}`,
-      select: "version status rejectedReason originalUrl createdAt",
+      select: "version status rejectedReason originalUrl storage createdAt",
     }))
   );
 
@@ -60,6 +62,10 @@ const toFieldAgentKYCDTO = async (kyc) => {
       ifsc:          kyc.bank?.ifsc ?? null,
       bankName:      kyc.bank?.bankName ?? null,
       verified:      kyc.verification?.bank?.verified ?? false,
+      // KYC Phase 6 — holder-name state (safe: status, the verified payout
+      // name once verified, the check result — never the bank's name for
+      // an unconfirmed match, an account number or a URL).
+      ...applicantHolderStatus(kyc),
     },
 
     // Phase 7A (Cashfree Secure ID)
@@ -87,7 +93,7 @@ const toFieldAgentKYCDTO = async (kyc) => {
           version:        doc.version ?? 1,
           status:         doc.status ?? "UPLOADED",
           rejectedReason: doc.rejectedReason ?? null,
-          url:            doc.originalUrl ?? null,
+          storage:        kycDocumentStorageState(doc), // never a URL (KYC Phase 1)
           uploadedAt:     doc.createdAt ?? null,
         }];
       })
@@ -161,20 +167,20 @@ export const submitFieldAgentBankHandler = async (req, res, next) => {
  * POST /api/field-agent/kyc/documents/:documentType
  * The actual multer + Cloudinary upload happens in the route file
  * (mirroring ownerKyc.routes.js's inline pattern) — by the time this
- * handler runs, req.cloudinaryUrl/req.file are already set.
+ * handler runs, req.kycDocumentStorage/req.file are already set.
  */
 export const uploadFieldAgentDocumentHandler = async (req, res, next) => {
   try {
     const documentKey = req.params.documentType;
 
-    if (!req.cloudinaryUrl) {
-      return next(Errors.badRequest("Document upload failed — no file URL returned"));
+    if (!req.kycDocumentStorage?.publicId) {
+      return next(Errors.badRequest("Document upload failed — no stored file reference"));
     }
 
     const { document } = await attachFieldAgentDocument({
       userId:        req.user._id,
       documentKey,
-      cloudinaryUrl: req.cloudinaryUrl,
+      storage:       req.kycDocumentStorage,
       mimeType:      req.file?.mimetype ?? null,
       sizeBytes:     req.file?.size ?? 0,
       fileBuffer:    req.file?.buffer ?? null,
@@ -187,7 +193,7 @@ export const uploadFieldAgentDocumentHandler = async (req, res, next) => {
         documentType: documentKey,
         documentId:   document._id,
         version:      document.version,
-        url:          document.originalUrl,
+        storage:      "PRIVATE",
         status:       document.status,
       },
     });

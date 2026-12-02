@@ -14,12 +14,22 @@ import NotificationService from "../../../services/NotificationService.js";
 import { NOTIFICATION_CHANNEL } from "../../../constants/notification.constants.js";
 import { NOTIFICATION_EVENTS } from "../../notifications/constants/notificationEvents.constants.js";
 import { Errors, successResponse } from "../../../utils/response.js";
-import { APPLICANT_TYPE, KYC_STATUS } from "../constants/kyc.constants.js";
+import { APPLICANT_TYPE, FIELD_AGENT_DOCUMENT_KEY_MAP, KYC_STATUS, OWNER_DOCUMENT_KEY_MAP, VERIFICATION_ACTION } from "../constants/kyc.constants.js";
 import { toDetailDTO, toListDTO, toSummaryDTO } from "../dto/adminKyc.dto.js";
 import KYC from "../models/KYC.js";
 import { syncFieldAgentApplicationOnApproval, syncFieldAgentApplicationOnRejection } from "../services/fieldAgentKyc.service.js";
 import { approveKYC, assignKYC, getKYCLogs, rejectKYC, requestReupload } from "../services/kyc.service.js";
-import { verifyAadhaar, verifyBank, verifyPAN } from "../services/verification.service.js";
+import { verifyAadhaar, verifyBank, verifyComponentManually, verifyPAN } from "../services/verification.service.js";
+import {
+  assertManualReason,
+  assertMatchesSubmittedAadhaar,
+  assertMatchesSubmittedBank,
+  assertMatchesSubmittedPAN,
+  resolveManualEvidence,
+} from "../services/manualVerification.service.js";
+import { kycDocumentStorageState, signedKycDocumentUrl } from "../services/kycDocumentStorage.service.js";
+import KYCDocument from "../models/KYCDocument.js";
+import VerificationLog from "../models/VerificationLog.js";
 import { validateApprove, validateAssign, validateReject, validateRequestReupload } from "../validators/kyc.validator.js";
 
 const isValidId = (id) => /^[0-9a-fA-F]{24}$/.test(id);
@@ -111,6 +121,23 @@ const assertKYCInScope = async (kyc, admin) => {
   }
 };
 
+
+// ─── KYC Phase 1 — manual verification evidence ───────────────────────
+// manualVerification.service.js throws plain Errors with .status; turn
+// them into the module's AppErrors so they reach the client as 400/409.
+const asHttp = async (fn) => {
+  try { return await fn(); } catch (e) {
+    if (e?.status === 400) throw Errors.badRequest(e.message);
+    if (e?.status === 409) throw Errors.conflict(e.message);
+    throw e;
+  }
+};
+// Reads + validates { evidenceDocumentIds, reason } from the body.
+const manualEvidenceFrom = (req, kyc, component) => asHttp(async () => ({
+  documentIds: await resolveManualEvidence({ kyc, component, evidenceDocumentIds: req.body?.evidenceDocumentIds }),
+  reason:      assertManualReason(req.body?.reason),
+}));
+
 /**
  * GET /admin/kyc/summary
  */
@@ -137,6 +164,12 @@ export const getKYCSummary = async (req, res, next) => {
           reverifyRequired:  { $sum: { $cond: [{ $eq: ["$status", KYC_STATUS.REVERIFY_REQUIRED]  }, 1, 0] } },
           highRisk:          { $sum: { $cond: [{ $gt: ["$risk.score", 60]                        }, 1, 0] } },
           manualReviewQueue: { $sum: { $cond: [{ $eq: ["$risk.manualReviewRequired", true]       }, 1, 0] } },
+          // KYC Phase 6 — bank verified before the holder-name fix (no
+          // verified payout name): payouts blocked until re-verified.
+          bankHolderMissing: { $sum: { $cond: [{ $and: [
+            { $eq: ["$verification.bank.verified", true] },
+            { $in: [{ $ifNull: ["$bank.verifiedHolder.name", null] }, [null, ""]] },
+          ] }, 1, 0] } },
         },
       },
     ]);
@@ -160,6 +193,7 @@ export const listKYCForAdmin = async (req, res, next) => {
       limit     = 20,
       status    = "ALL",
       search    = "",
+      bankHolder = "ALL",
       sortBy    = "submittedAt",
       sortOrder = "desc",
     } = req.query;
@@ -199,6 +233,13 @@ export const listKYCForAdmin = async (req, res, next) => {
     const filter = { isDeleted: { $ne: true } };
     if (filteredOwnerIds) filter.ownerId = { $in: filteredOwnerIds };
     if (status !== "ALL") filter.status  = status;
+    // KYC Phase 6 — legacy records: bank verified but no verified payout
+    // (holder) name, so payouts are blocked until the bank is re-verified.
+    // Same territory scope as every other filter (ownerId above).
+    if (bankHolder === "MISSING") {
+      filter["verification.bank.verified"] = true;
+      filter["bank.verifiedHolder.name"]   = { $in: [null, ""] };
+    }
 
     const SORT_WHITELIST = ["submittedAt", "createdAt"];
     const sortField = SORT_WHITELIST.includes(sortBy) ? sortBy : "submittedAt";
@@ -240,12 +281,13 @@ export const getKYCDetail = async (req, res, next) => {
 
     const kyc = await KYC.findOne({ _id: req.params.id, isDeleted: { $ne: true } })
       .populate("ownerId",                   "name phone email accountStatus createdAt")
-      .populate("documents.panCard",         "documentType status originalUrl thumbnailUrl version isCurrentVersion rejectedReason createdAt")
-      .populate("documents.aadhaarFront",    "documentType status originalUrl thumbnailUrl version isCurrentVersion rejectedReason createdAt")
-      .populate("documents.aadhaarBack",     "documentType status originalUrl thumbnailUrl version isCurrentVersion rejectedReason createdAt")
-      .populate("documents.cancelledCheque", "documentType status originalUrl thumbnailUrl version isCurrentVersion rejectedReason createdAt")
-      .populate("documents.gstCertificate",  "documentType status originalUrl thumbnailUrl version isCurrentVersion rejectedReason createdAt")
-      .populate("documents.selfie",          "documentType status originalUrl thumbnailUrl version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.panCard",         "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.aadhaarFront",    "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.aadhaarBack",     "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.cancelledCheque", "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.gstCertificate",  "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.selfie",          "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
+      .populate("documents.livenessVideo",   "documentType status originalUrl storage version isCurrentVersion rejectedReason createdAt")
       .populate("review.assignedTo",         "name adminLevel")
       .populate("review.reviewedBy",         "name adminLevel")
       .lean();
@@ -272,6 +314,9 @@ export const getKYCDetail = async (req, res, next) => {
           triggeredBy: l.triggeredBy
             ? { id: l.triggeredBy._id, name: l.triggeredBy.name, adminLevel: l.triggeredBy.adminLevel }
             : null,
+          // KYC Phase 1 — reviewer role + cited evidence (ids only; never a URL)
+          triggeredByRole:     l.triggeredByRole ?? null,
+          evidenceDocumentIds: Array.isArray(l.metadata?.evidenceDocumentIds) ? l.metadata.evidenceDocumentIds : [],
           createdAt: l.createdAt,
         })),
       },
@@ -582,11 +627,16 @@ export const verifyPANHandler = async (req, res, next) => {
     if (!kyc) return next(Errors.notFound("KYC not found"));
     await assertKYCInScope(kyc, admin);
 
+    // KYC Phase 1 — evidence + reason + the applicant's own PAN only.
+    const evidence = await manualEvidenceFrom(req, kyc, "pan");
+    await asHttp(async () => assertMatchesSubmittedPAN(kyc, panNumber.trim().toUpperCase()));
+
     const { success, result } = await verifyPAN({
       kyc, panNumber: panNumber.trim().toUpperCase(),
       nameOnPAN: nameOnPAN?.trim() || null,
       adminId: admin._id, adminLevel: admin.adminLevel,
       requestId: req.requestId ?? null,
+      evidence,
     });
 
     return successResponse(res, {
@@ -613,18 +663,24 @@ export const verifyAadhaarHandler = async (req, res, next) => {
     assertAdminLevel(admin, ["INDIA", "STATE"]);
     if (!isValidId(req.params.id)) return next(Errors.badRequest("Invalid KYC ID"));
 
-    const { last4 } = req.body;
-    if (!last4?.trim() || !/^\d{4}$/.test(last4.trim())) {
-      return next(Errors.badRequest("last4 must be 4 digits"));
+    // KYC Phase 1 — the FULL 12-digit Aadhaar (Verhoeff-checked) that must
+    // equal the applicant's own submitted number; last-four matching is gone.
+    const aadhaarNumber = String(req.body?.aadhaarNumber ?? "").replace(/\s/g, "");
+    if (!/^\d{12}$/.test(aadhaarNumber)) {
+      return next(Errors.badRequest("aadhaarNumber (all 12 digits) is required — last-four-digit verification is no longer accepted"));
     }
 
     const kyc = await KYC.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
     if (!kyc) return next(Errors.notFound("KYC not found"));
     await assertKYCInScope(kyc, admin);
 
+    const evidence = await manualEvidenceFrom(req, kyc, "aadhaar");
+    await asHttp(async () => assertMatchesSubmittedAadhaar(kyc, aadhaarNumber));
+
     const { success, result } = await verifyAadhaar({
-      kyc, last4: last4.trim(),
+      kyc, aadhaarNumber,
       adminId: admin._id, adminLevel: admin.adminLevel,
+      evidence,
       requestId: req.requestId ?? null,
     });
 
@@ -652,7 +708,15 @@ export const verifyBankHandler = async (req, res, next) => {
     assertAdminLevel(admin, ["INDIA", "STATE"]);
     if (!isValidId(req.params.id)) return next(Errors.badRequest("Invalid KYC ID"));
 
-    const { accountNumber, ifsc, bankName, accountHolder } = req.body;
+    // Bank holder-name fix — the admin never supplies the applicant's
+    // name. `holderNameOnEvidence` (older panels send it as
+    // `accountHolder`) is the name the admin reads on the bank evidence;
+    // it is only used for an evidence-based holder review and never
+    // overwrites the applicant's submitted name. `bankName` is ignored
+    // (the applicant's submitted bank name is kept).
+    const { accountNumber, ifsc } = req.body;
+    const nameOnEvidence = (req.body.holderNameOnEvidence ?? req.body.accountHolder ?? "").toString().trim();
+    const exceptionType  = req.body.holderNameException ?? null;
     if (!accountNumber?.trim()) return next(Errors.badRequest("accountNumber is required"));
     if (accountNumber.trim().replace(/\D/g,'').length < 9 || accountNumber.trim().replace(/\D/g,'').length > 18) {
       return next(Errors.badRequest("Account number must be 9–18 digits"));
@@ -661,26 +725,33 @@ export const verifyBankHandler = async (req, res, next) => {
     if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(ifsc.trim().toUpperCase())) {
       return next(Errors.badRequest("Invalid IFSC format. Expected: ABCD0123456"));
     }
-    if (!bankName?.trim())      return next(Errors.badRequest("bankName is required"));
-    if (!accountHolder?.trim()) return next(Errors.badRequest("accountHolder is required"));
 
     const kyc = await KYC.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
     if (!kyc) return next(Errors.notFound("KYC not found"));
     await assertKYCInScope(kyc, admin);
 
-    const { success, result } = await verifyBank({
+    // KYC Phase 1 — evidence + reason, and ONLY the applicant's own
+    // submitted account (an admin can never verify, i.e. redirect
+    // payouts to, a different account).
+    const evidence = await manualEvidenceFrom(req, kyc, "bank");
+    await asHttp(async () => assertMatchesSubmittedBank(kyc, { accountNumber: accountNumber.trim(), ifsc: ifsc.trim() }));
+
+    const { success, result, holderCheck, reviewRequired } = await verifyBank({
       kyc,
       accountNumber:  accountNumber.trim(),
       ifsc:           ifsc.trim().toUpperCase(),
-      bankName:       bankName.trim(),
-      accountHolder:  accountHolder.trim(),
+      bankName:       kyc.bank?.bankName ?? null,
       adminId:        admin._id,
       adminLevel:     admin.adminLevel,
       requestId:      req.requestId ?? null,
+      evidence,
+      holderReview:   nameOnEvidence ? { nameOnEvidence, exceptionType } : null,
     });
 
     return successResponse(res, {
-      message: success ? "Bank verified successfully" : "Bank verification failed",
+      message: success ? "Bank verified successfully"
+        : reviewRequired ? "Bank account is valid, but the holder name needs an evidence-based review"
+        : "Bank verification failed",
       data: {
         id:            kyc._id,
         status:        kyc.status,
@@ -690,6 +761,101 @@ export const verifyBankHandler = async (req, res, next) => {
         pennyDrop:     kyc.bank.pennyDropStatus,
         source:        result.source,
         remarks:       result.remarks,
+        holderCheck,
+        holderReviewRequired: !!reviewRequired,
+        verifiedHolderName:   kyc.bank.verifiedHolder?.name ?? null,
+        verifiedHolderSource: kyc.bank.verifiedHolder?.source ?? null,
+      },
+    });
+  } catch (err) { next(err) }
+};
+/**
+ * PATCH /admin/kyc/:id/verify-face      body: { evidenceDocumentIds, reason }
+ * PATCH /admin/kyc/:id/verify-liveness  body: { evidenceDocumentIds, reason }
+ * KYC Phase 1 — authorised MANUAL face / liveness verification, for an
+ * applicant who could not use the automated Cashfree check. Evidence:
+ * face = selfie + a photo ID (PAN card or Aadhaar front); liveness = the
+ * applicant's uploaded liveness VIDEO (a still image is never accepted).
+ * INDIA/STATE admins within territory scope, same as the other verifies.
+ */
+const manualComponentHandler = (component) => async (req, res, next) => {
+  try {
+    const admin = req.user;
+    assertAdminLevel(admin, ["INDIA", "STATE"]);
+    if (!isValidId(req.params.id)) return next(Errors.badRequest("Invalid KYC ID"));
+
+    const kyc = await KYC.findOne({ _id: req.params.id, isDeleted: { $ne: true } });
+    if (!kyc) return next(Errors.notFound("KYC not found"));
+    await assertKYCInScope(kyc, admin);
+    if (kyc.verification?.[component]?.verified === true) {
+      return next(Errors.conflict(`${component} is already verified`));
+    }
+
+    const evidence = await manualEvidenceFrom(req, kyc, component);
+    await verifyComponentManually({
+      kyc, component, adminId: admin._id, adminLevel: admin.adminLevel, evidence, requestId: req.requestId ?? null,
+    });
+
+    return successResponse(res, {
+      message: `${component === "face" ? "Face" : "Liveness"} verified manually`,
+      data: {
+        id: kyc._id,
+        status: kyc.status,
+        [`${component}Verified`]: true,
+        source: "MANUAL",
+        evidenceDocumentIds: evidence.documentIds,
+      },
+    });
+  } catch (err) { next(err) }
+};
+export const verifyFaceManualHandler = manualComponentHandler("face");
+export const verifyLivenessManualHandler = manualComponentHandler("liveness");
+
+/**
+ * GET /admin/kyc/:id/documents/:documentKey/view
+ * KYC Phase 1 — the ONLY way to see a KYC document. Same level + territory
+ * scope as the KYC detail itself; returns a signed URL valid for a few
+ * minutes (never stored, never logged). Every view is written to the
+ * immutable VerificationLog (who, when, which document — not the URL).
+ */
+export const viewKycDocumentHandler = async (req, res, next) => {
+  try {
+    const admin = req.user;
+    assertAdminLevel(admin, ["INDIA", "STATE", "DISTRICT"]);
+    if (!isValidId(req.params.id)) return next(Errors.badRequest("Invalid KYC ID"));
+    const documentKey = req.params.documentKey;
+    if (!OWNER_DOCUMENT_KEY_MAP[documentKey] && !FIELD_AGENT_DOCUMENT_KEY_MAP[documentKey]) {
+      return next(Errors.badRequest("Unknown document"));
+    }
+
+    const kyc = await KYC.findOne({ _id: req.params.id, isDeleted: { $ne: true } }).select("ownerId applicantType documents");
+    if (!kyc) return next(Errors.notFound("KYC not found"));
+    await assertKYCInScope(kyc, admin);
+
+    const docId = kyc.documents?.[documentKey];
+    const doc = docId ? await KYCDocument.findOne({ _id: docId, kycId: kyc._id, isDeleted: { $ne: true } }).select("originalUrl storage documentType mimeType version").lean() : null;
+    const view = doc ? signedKycDocumentUrl(doc) : null;
+    if (!view) return next(Errors.notFound("Document not uploaded"));
+
+    await VerificationLog.create({
+      kycId: kyc._id, ownerId: kyc.ownerId,
+      action: VERIFICATION_ACTION.DOCUMENT_VIEWED,
+      triggeredBy: admin._id, triggeredByRole: admin.adminLevel,
+      field: documentKey, success: true, requestId: req.requestId ?? null,
+      metadata: { documentId: String(doc._id), version: doc.version ?? 1, storage: kycDocumentStorageState(doc) },
+    });
+
+    res.set("Cache-Control", "no-store");
+    return successResponse(res, {
+      message: "Document link created",
+      data: {
+        documentKey,
+        documentId: doc._id,
+        mimeType:   doc.mimeType ?? null,
+        url:        view.url,
+        expiresAt:  view.expiresAt,
+        storage:    kycDocumentStorageState(doc),
+        legacyPublic: view.legacyPublic,
       },
     });
   } catch (err) { next(err) }

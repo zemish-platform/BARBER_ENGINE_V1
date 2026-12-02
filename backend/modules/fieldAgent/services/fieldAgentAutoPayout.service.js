@@ -46,8 +46,7 @@ import { buildBeneficiaryId } from "../../../services/settlement/cashfree/cashfr
 import { assertValidProviderResult } from "../../../services/settlement/PayoutProvider.js";
 import { SETTLEMENT_STATUS } from "../../../services/settlement/SettlementEnums.js";
 import { isCashfreePayoutConfigured } from "../../../services/settlement/cashfree/cashfreePayoutClient.js";
-import { decrypt } from "../../kyc/services/encryption.service.js";
-import KYC from "../../kyc/models/KYC.js";
+import { beneficiaryFromEligibleKyc, checkPayoutEligibilityForUser } from "../../payout/services/payoutKycResolver.service.js";
 import { APPLICANT_TYPE } from "../../kyc/constants/kyc.constants.js";
 import FieldAgent from "../models/FieldAgent.js";
 import FieldAgentAuditEvent from "../models/FieldAgentAuditEvent.js";
@@ -82,23 +81,22 @@ export const isAutoPayoutEnabled = async () => {
 export const resolveDestination = async (payout) => {
   const fieldAgent = await FieldAgent.findById(payout.fieldAgentRef).select("userRef").lean();
   if (!fieldAgent) return null;
-  const [kyc, user] = await Promise.all([
-    KYC.findOne({ ownerId: fieldAgent.userRef, applicantType: APPLICANT_TYPE.FIELD_AGENT, isDeleted: { $ne: true } }).select("bank").lean(),
+  const [eligibility, user] = await Promise.all([
+    checkPayoutEligibilityForUser({ ownerUserId: fieldAgent.userRef, applicantType: APPLICANT_TYPE.FIELD_AGENT }),
     User.findById(fieldAgent.userRef).select("phone").lean(),
   ]);
-  const bank = kyc?.bank;
-  if (!bank || bank.pennyDropStatus !== "SUCCESS" || !bank.encryptedAccount) return null;
-
-  const accountNumber = decrypt(bank.encryptedAccount);
-  const snap = payout.bankSnapshot || {};
-  if (!accountNumber) return null;
-  if (bank.ifsc !== snap.ifsc || bank.maskedAccount !== snap.maskedAccount) return null;
-  if (!String(snap.maskedAccount || "").endsWith(accountNumber.slice(-4))) return null;
+  // KYC Phase 1 — fresh central eligibility right before any Cashfree
+  // transfer (approval, automatic dispatch and reconciliation re-send).
+  if (!eligibility.eligible) return null;
+  // Bank holder-name fix — same central beneficiary rule as every other
+  // payout path: verified holder name, snapshot account + name match.
+  const beneficiary = beneficiaryFromEligibleKyc(eligibility.kyc, payout.bankSnapshot);
+  if (!beneficiary) return null;
 
   const phone = String(user?.phone || "").replace(/\D/g, "").slice(-10);
   if (phone.length !== 10) return null;
 
-  return { name: bank.accountHolder, accountNumber, ifsc: bank.ifsc, phone };
+  return { name: beneficiary.accountHolder, accountNumber: beneficiary.accountNumber, ifsc: beneficiary.ifsc, phone };
 };
 
 // Plain (non-transactional) writes can still hit a WriteConflict when they

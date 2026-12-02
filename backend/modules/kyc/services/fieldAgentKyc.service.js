@@ -53,6 +53,7 @@ import {
     FIELD_AGENT_REQUIRED_DOCUMENT_KEYS,
     KYC_STATUS,
     VERIFICATION_ACTION,
+    VERIFICATION_STATUS,
 } from "../constants/kyc.constants.js";
 import FieldAgentKycSyncEvent, {
     FIELD_AGENT_KYC_SYNC_SOURCE,
@@ -61,7 +62,16 @@ import FieldAgentKycSyncEvent, {
 import KYCDocument from "../models/KYCDocument.js";
 import VerificationLog from "../models/VerificationLog.js";
 import { encrypt } from "./encryption.service.js";
+import { bankChangeMeta, compareBankSubmission, invalidateBankVerification, retireChequeAfterAccountChange } from "./bankAccountChange.service.js";
+import { providerReadableKycDocumentUrl } from "./kycDocumentStorage.service.js";
 import { approveKYC, getOrCreateKYC } from "./kyc.service.js";
+import {
+  assertNoOpenReuploads,
+  fulfillReuploadRequests,
+  resubmissionStatus,
+  reuploadBlocksAutoApproval,
+} from "./kycReupload.service.js";
+import { evaluateRequiredVerifications } from "../../payout/services/payoutKycResolver.service.js";
 import { maskAadhaar, maskAccount, maskPAN } from "./masking.service.js";
 import {
     initiateAadhaarOTP,
@@ -283,7 +293,14 @@ const allMandatoryVerified = (kyc) =>
 export const attemptFieldAgentAutoApproval = async (kyc) => {
   if (kyc.applicantType !== APPLICANT_TYPE.FIELD_AGENT) return null;
   if (kyc.status === KYC_STATUS.VERIFIED) return null;
+  if (reuploadBlocksAutoApproval(kyc)) return null; // KYC Phase 5 — admin asked for a re-upload
   if (!allMandatoryVerified(kyc)) return null;
+  // KYC Phase 1 — approveKYC() now enforces the shared component rule
+  // (genuine status/source/date, nothing older than a rejection, bank
+  // still verified). Check it here first so a successful verification
+  // step is never turned into an error response; the agent simply stays
+  // un-approved until every component passes.
+  if (evaluateRequiredVerifications(kyc).length > 0) return null;
 
   const updated = await approveKYC({
     kyc,
@@ -370,12 +387,25 @@ export const submitFieldAgentBank = async ({ userId, accountHolder, accountNumbe
   try {
     session.startTransaction();
 
-    kyc.bank.accountHolder    = accountHolder;
-    kyc.bank.encryptedAccount = encrypt(accountNumber);
-    kyc.bank.maskedAccount    = maskAccount(accountNumber);
-    kyc.bank.ifsc             = ifsc;
-    kyc.bank.bankName         = bankName;
-    kyc.bank.pennyDropStatus  = "NOT_INITIATED";
+    // KYC Phase 6 — re-sending the SAME account / IFSC / name keeps a
+    // valid bank verification (e.g. the Field Agent app's "Continue" after a
+    // successful instant check). A genuinely different account, IFSC or
+    // submitted name is a NEW, unverified account: clear the bank
+    // verification, penny drop, verified holder (payout beneficiary) and
+    // provider name check together (bankAccountChange.service.js). The
+    // previous result stays in VerificationLog history.
+    const change = compareBankSubmission(kyc.bank, { accountNumber, ifsc, accountHolder });
+    const hadPreviousAccount = !!kyc.bank?.encryptedAccount;
+    kyc.bank.bankName = bankName;
+    if (change.identityChanged) {
+      kyc.bank.accountHolder    = accountHolder;
+      kyc.bank.encryptedAccount = encrypt(accountNumber);
+      kyc.bank.maskedAccount    = maskAccount(accountNumber);
+      kyc.bank.ifsc             = ifsc;
+      invalidateBankVerification(kyc);
+      // Bank-change policy — the cheque on file proves the OLD account.
+      await retireChequeAfterAccountChange({ kyc, change, hadPreviousAccount, session, triggeredBy: kyc.ownerId, triggeredByRole: "FIELD_AGENT", requestId });
+    }
 
     await kyc.save({ session });
 
@@ -384,8 +414,10 @@ export const submitFieldAgentBank = async ({ userId, accountHolder, accountNumbe
       action: VERIFICATION_ACTION.BANK_SUBMITTED,
       triggeredBy: kyc.ownerId,
       requestId,
-      remarks: "Field Agent submitted bank details",
-      metadata: { maskedAccount: kyc.bank.maskedAccount },
+      remarks: change.identityChanged
+        ? "Field Agent submitted bank details"
+        : "Field Agent re-submitted the same bank details — existing verification kept",
+      metadata: bankChangeMeta(change, kyc.bank.maskedAccount),
     });
 
     await session.commitTransaction();
@@ -402,13 +434,21 @@ export const submitFieldAgentBank = async ({ userId, accountHolder, accountNumbe
  * ─── ATTACH DOCUMENT (after Cloudinary upload) ────────────────────
  * Same versioning/hashing pattern as ownerKyc.service.js::attachDocument.
  */
-export const attachFieldAgentDocument = async ({ userId, documentKey, cloudinaryUrl, mimeType, sizeBytes, fileBuffer, requestId }) => {
+export const attachFieldAgentDocument = async ({ userId, documentKey, storage, mimeType, sizeBytes, fileBuffer, requestId }) => {
   const kyc = await getOrCreateFieldAgentKYC(userId);
-  assertFieldAgentKYCEditable(kyc);
+  // KYC Phase 5 — documents an admin asked to be re-uploaded can be
+  // uploaded while REVERIFY_REQUIRED; identity / bank edits cannot.
+  if (kyc.status !== KYC_STATUS.REVERIFY_REQUIRED) assertFieldAgentKYCEditable(kyc);
 
   const documentType = FIELD_AGENT_DOCUMENT_KEY_MAP[documentKey];
   if (!documentType) {
     const err = new Error(`Unknown document key: ${documentKey}`);
+    err.status = 400;
+    throw err;
+  }
+
+  if (!storage?.publicId) {
+    const err = new Error("Document upload failed — no stored file reference");
     err.status = 400;
     throw err;
   }
@@ -430,7 +470,8 @@ export const attachFieldAgentDocument = async ({ userId, documentKey, cloudinary
       ownerId:          kyc.ownerId,
       kycId:            kyc._id,
       documentType,
-      originalUrl:      cloudinaryUrl,
+      originalUrl:      null,    // KYC Phase 1 — private storage, no URL kept
+      storage,
       mimeType:         mimeType ?? null,
       sizeBytes:        sizeBytes ?? 0,
       sha256Hash,
@@ -448,6 +489,7 @@ export const attachFieldAgentDocument = async ({ userId, documentKey, cloudinary
     }
 
     kyc.documents[documentKey] = newDoc._id;
+    const answeredRequests = fulfillReuploadRequests(kyc, documentKey, newDoc._id); // KYC Phase 5
     await kyc.save({ session });
 
     await log(session, {
@@ -456,8 +498,14 @@ export const attachFieldAgentDocument = async ({ userId, documentKey, cloudinary
       triggeredBy: kyc.ownerId,
       field: documentKey,
       requestId,
-      remarks: `Document uploaded: ${documentKey} (v${newDoc.version})`,
-      metadata: { documentId: newDoc._id, version: newDoc.version },
+      remarks: answeredRequests
+        ? `Requested re-upload received: ${documentKey} (v${newDoc.version})`
+        : `Document uploaded: ${documentKey} (v${newDoc.version})`,
+      metadata: {
+        documentId: newDoc._id, version: newDoc.version,
+        replacesDocumentId: previousDoc?._id ?? null,
+        reuploadRequestAnswered: answeredRequests > 0,
+      },
     });
 
     await session.commitTransaction();
@@ -582,16 +630,16 @@ export const verifyFieldAgentFaceMatch = async ({ userId, requestId }) => {
     throw err;
   }
 
-  await kyc.populate({ path: "documents.selfie", select: "originalUrl" });
-  const selfieDoc = kyc.documents?.selfie;
-  if (!selfieDoc?.originalUrl) {
+  await kyc.populate({ path: "documents.selfie", select: "originalUrl storage" });
+  const selfieUrl = providerReadableKycDocumentUrl(kyc.documents?.selfie);
+  if (!selfieUrl) {
     const err = new Error("Upload a selfie before requesting face match");
     err.status = 400;
     throw err;
   }
 
   const outcome = await verifyFaceMatch({
-    kyc, selfieUrl: selfieDoc.originalUrl, requestId,
+    kyc, selfieUrl, requestId,
     actorId: userId, actorRole: "FIELD_AGENT", actorIsAdmin: false,
   });
 
@@ -613,16 +661,16 @@ export const verifyFieldAgentLiveness = async ({ userId, requestId }) => {
     throw err;
   }
 
-  await kyc.populate({ path: "documents.selfie", select: "originalUrl" });
-  const selfieDoc = kyc.documents?.selfie;
-  if (!selfieDoc?.originalUrl) {
+  await kyc.populate({ path: "documents.selfie", select: "originalUrl storage" });
+  const selfieUrl = providerReadableKycDocumentUrl(kyc.documents?.selfie);
+  if (!selfieUrl) {
     const err = new Error("Upload a selfie before requesting a liveness check");
     err.status = 400;
     throw err;
   }
 
   const outcome = await verifyLiveness({
-    kyc, selfieUrl: selfieDoc.originalUrl, requestId,
+    kyc, selfieUrl, requestId,
     actorId: userId, actorRole: "FIELD_AGENT", actorIsAdmin: false,
   });
 
@@ -661,7 +709,9 @@ export const verifyFieldAgentGST = async ({ userId, gstNumber, requestId }) => {
  */
 export const submitFieldAgentKYC = async ({ userId, requestId }) => {
   const kyc = await getOrCreateFieldAgentKYC(userId);
-  assertFieldAgentKYCEditable(kyc);
+  const isResubmission = kyc.status === KYC_STATUS.REVERIFY_REQUIRED; // KYC Phase 5
+  if (isResubmission) assertNoOpenReuploads(kyc, "resubmit your KYC");
+  else assertFieldAgentKYCEditable(kyc);
 
   const missingDocs = FIELD_AGENT_REQUIRED_DOCUMENT_KEYS.filter((key) => !kyc.documents?.[key]);
   const missingFields = [];
@@ -687,8 +737,9 @@ export const submitFieldAgentKYC = async ({ userId, requestId }) => {
   try {
     session.startTransaction();
 
-    kyc.status      = KYC_STATUS.PENDING;
+    kyc.status      = isResubmission ? resubmissionStatus(kyc) : KYC_STATUS.PENDING;
     kyc.submittedAt = kyc.submittedAt || new Date();
+    if (isResubmission) kyc.resubmittedAt = new Date();
     kyc.review.rejectReason = null;
 
     await kyc.save({ session });
@@ -698,7 +749,10 @@ export const submitFieldAgentKYC = async ({ userId, requestId }) => {
       action: VERIFICATION_ACTION.KYC_SUBMITTED,
       triggeredBy: kyc.ownerId,
       requestId,
-      remarks: "Field Agent submitted KYC for review",
+      remarks: isResubmission
+        ? "Field Agent resubmitted KYC after re-upload"
+        : "Field Agent submitted KYC for review",
+      metadata: isResubmission ? { resubmission: true, status: kyc.status } : null,
     });
 
     if (wasRejected) {

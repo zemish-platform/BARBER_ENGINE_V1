@@ -47,6 +47,7 @@ export const OPEN_PAYOUT_STATUSES = [
 export const PAYOUT_PROVIDER = {
   MANUAL:    "MANUAL",     // admin transfers by hand, enters UTR themselves
   RAZORPAYX: "RAZORPAYX",  // automatic — Razorpay Payouts API
+  CASHFREE:  "CASHFREE",   // KYC Phase 1 — automatic Cashfree Payout to the verified KYC beneficiary
 };
 
 const PayoutRequestSchema = new mongoose.Schema(
@@ -127,6 +128,20 @@ const PayoutRequestSchema = new mongoose.Schema(
       type: Date,
       default: null,
     },
+
+    // ── KYC Phase 1 — automatic Cashfree payout (additive) ──
+    // Display-safe copy of the VERIFIED KYC bank account taken when the
+    // request is created (never client-supplied). Dispatch re-checks the
+    // live KYC record still matches it before any money moves.
+    bankSnapshot: {
+      accountHolder: { type: String, default: null },
+      maskedAccount: { type: String, default: null },
+      ifsc:          { type: String, default: null },
+      bankName:      { type: String, default: null },
+    },
+    providerStatus:        { type: String, default: null, maxlength: 60 },
+    providerBeneficiaryId: { type: String, default: null },
+    fundsReleased:         { type: Boolean, default: false },
   },
   { timestamps: true, versionKey: false }
 );
